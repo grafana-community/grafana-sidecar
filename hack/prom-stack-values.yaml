@@ -1,0 +1,65 @@
+alertmanager:
+  enabled: false
+defaultRules:
+   create: false
+kubeStateMetrics:
+  enabled: false
+nodeExporter:
+  enabled: false
+
+grafana:
+  adminUser: root
+  adminPassword: secret # Known default for easy testing
+
+  extraObjects:
+    - |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: {{ include "grafana.fullname" . }}-sidecar-config
+        namespace: {{ include "grafana.namespace" . }}
+        labels:
+          {{- include "grafana.labels" . | nindent 4 }}
+      data:
+        grafana.yaml: |
+          apiVersion: grafana.integreatly.org/v1beta1
+          kind: Grafana
+          metadata:
+            name: {{ include "grafana.fullname" . }}
+            namespace: {{ include "grafana.namespace" . }}
+            labels:
+              {{- include "grafana.labels" . | nindent 4 }}
+          spec:
+            external:
+              url: "http://{{ include "grafana.fullname" . }}.{{ include "grafana.namespace" . }}.svc.cluster.local:{{ .Values.service.port }}/"
+              adminUser:
+                name: {{ (tpl .Values.admin.existingSecret .) | default (include "grafana.fullname" .) }}
+                key: {{ .Values.admin.userKey | default "admin-user" }}
+              adminPassword:
+                name: {{ (tpl .Values.admin.existingSecret .) | default (include "grafana.fullname" .) }}
+                key: {{ .Values.admin.passwordKey | default "admin-password" }}
+
+    - apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: folders
+        labels:
+          grafana_manifest: "1"
+      data:
+        sidecar-folder: |
+          apiVersion: folder.grafana.app/v1
+          kind: Folder
+          metadata:
+            name: sidecar
+            namespace: default
+          spec:
+            title: "Sidecar!"
+        sidecar-folder-second: |
+          apiVersion: folder.grafana.app/v1
+          kind: Folder
+          metadata:
+            name: sidecar-second
+            namespace: default
+          spec:
+            title: "Sidecar too!"
+            description: "not empty"

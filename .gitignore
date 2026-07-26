@@ -1,0 +1,17 @@
+bin
+*.out
+
+# editor and IDE paraphernalia
+.idea
+*.swp
+*.swo
+*~
+
+.vscode/
+.DS_Store
+.helix/
+.mirrord
+
+# Ignore hack folder except explicitly added
+# git add --force <filename>
+hack/

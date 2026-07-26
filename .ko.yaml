@@ -1,0 +1,10 @@
+builds:
+- id: grafana-sidecar
+  dir: .
+  main: .
+  flags:
+  - -trimpath
+  # Disable debug symbols and DWARF debug data
+  ldflags:
+  - -S
+  - -w
