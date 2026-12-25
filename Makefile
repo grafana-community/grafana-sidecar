@@ -14,6 +14,7 @@ test: ## Run the unit tests.
 .PHONY: lint
 lint: ## Run the linters.
 	golangci-lint run
+	cd test/e2e && golangci-lint run
 
 .PHONY: image
 image: ## Build the container image.
@@ -21,4 +22,4 @@ image: ## Build the container image.
 
 .PHONY: e2e
 e2e: image ## Test the image with a real Kubernetes API server and Grafana.
-	IMAGE=$(IMAGE) test/e2e/run.sh
+	cd test/e2e && IMAGE=$(IMAGE) go test -count=1 -timeout 10m ./...

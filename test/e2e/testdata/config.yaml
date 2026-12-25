@@ -1,27 +1,34 @@
 grafana:
   tokenFile: /kube/token
   tokenHeader: X-JWT-Assertion
+downloads:
+  # The certificate of k3s.
+  insecureSkipVerify: true
 provisioners:
   - type: datasources
-    namespaces: [ALL]
   - type: alerting
-    namespaces: [ALL]
+  - type: alerting
+    name: alerting-api
+    target: api
+    labelSelector: grafana_alert_api
+    # Often enough to notice an endless loop of updates.
+    resyncInterval: 1s
   - type: dashboards
-    namespaces: [ALL]
     dashboards:
       - path: default/download.json
-        url: http://k3s:8001/e2e/download.json
+        url: https://k3s:6443/static/e2e/download.json
         title: Downloaded
         inputs: {DS_PROMETHEUS: e2e}
   - type: dashboards
     name: dashboard-files
     target: files
     labelSelector: grafana_dashboard_file
-    namespaces: [ALL]
+  - type: dashboards
+    name: dashboards-org
+    organization: {id: 2}
+    labelSelector: grafana_dashboard_org
   - type: manifests
-    namespaces: [ALL]
     resources:
       - group: folder.grafana.app
         kind: Folder
   - type: repositories
-    namespaces: [ALL]

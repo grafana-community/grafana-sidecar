@@ -54,7 +54,6 @@ grafana:
   caFile: ""
   insecureSkipVerify: false
   timeout: 1m
-  namespace: default           # For manifests: "default" is organization 1, "org-2" is organization 2.
 kubernetes:
   insecureSkipVerify: false
 sync:
@@ -109,6 +108,8 @@ Settings of every provisioner:
 | `reload.initial`     | `true`                         | Set to `false` if Grafana starts after the first sync.                 |
 | `reload.path`        | depends on the type            | Path of the reload endpoint.                                           |
 
+`alerting` can also use the API instead of files, see [Alerting through the API](#alerting-through-the-api).
+
 If several resources provide the same file, the oldest resource wins and a warning is logged.
 
 ### Dashboards
@@ -138,6 +139,7 @@ provisioners:
 - Grafana shows the dashboards as provisioned and rejects changes in the UI.
 - If a dashboard becomes invalid or can't be downloaded, the last version stays in Grafana.
 - Dashboards appear shortly after Grafana has started, because the API has to be up.
+- Dashboards with an old `schemaVersion` work. Grafana migrates them, so it doesn't validate them against its schema.
 
 With `target: files`, the dashboards are [written to files](#provisioners-that-write-files) as with k8s-sidecar. Grafana
 then needs a dashboard provider for the folder. Use this for the settings of a provider, such as `allowUiUpdates`.
@@ -239,13 +241,13 @@ spec:
 - A connection without manifest is only deleted when no repository uses it, including repositories created in the UI.
 - If no manifest defines or references a connection, the credentials don't need the permission to list them.
 
-`repositories` handles the `Repository` and `Connection` objects of Git Sync. `manifests` handles the kinds you list, and has the default label selector
-`grafana_manifest`:
+`repositories` handles the `Repository` and `Connection` objects of Git Sync. `manifests` handles the kinds you list, and
+has the default label selector `grafana_manifest`:
 
 ```yaml
 provisioners:
   - type: manifests
-    resources:                       # Applied in this order.
+    resources:                       # Applied in this order, so list what others need first.
       - {group: folder.grafana.app, kind: Folder}
       - {group: playlist.grafana.app, kind: Playlist}
 ```
@@ -260,6 +262,71 @@ provisioners:
 - Nothing is deleted while any manifest is invalid or could not be applied.
 - Changes made in the Grafana UI are kept until the manifest changes.
 - `secure` values are only sent after they changed. A checksum of them is stored in an annotation of the object.
+
+#### Alerting through the API
+
+By default, `alerting` writes the provisioning files that Grafana has always supported. With `target: api`, it applies
+manifests of the [alert rule](https://grafana.com/docs/grafana/latest/developer-resources/api-reference/http-api/alert-rules/)
+and [notification](https://grafana.com/docs/grafana/latest/developer-resources/api-reference/http-api/alert-notifications/)
+APIs instead. Unlike with files, objects are deleted when their manifest is gone.
+
+```yaml
+provisioners:
+  - type: alerting
+    target: api
+```
+
+```yaml
+apiVersion: notifications.alerting.grafana.app/v1beta1
+kind: TimeInterval
+metadata:
+  name: alerting-weekends   # Starts with the name of the provisioner.
+spec:
+  name: weekends
+  time_intervals:
+    - weekdays: [saturday, sunday]
+```
+
+It handles `Folder`, `TemplateGroup`, `TimeInterval`, `Receiver`, `InhibitionRule`, `RoutingTree`, `RecordingRule`,
+`AlertRule` and `RuleSequence`, and applies them in this order, so that rules find their folder and receiver.
+
+- **Names:** Grafana doesn't store who created notification objects. The sidecar therefore only deletes those with a name
+  that starts with the name of the provisioner and a dash, such as `alerting-weekends`. Others are applied, but never
+  deleted. Don't use this prefix for objects of your own. Rules, rule sequences and folders can have any name.
+- Grafana shows the objects as provisioned and rejects changes in the UI.
+- The default notification policy is the `RoutingTree` with the name `user-defined`. It keeps its last state when the
+  manifest is gone.
+- After a restart, the sidecar updates every rule and notification object once, because Grafana doesn't store the
+  checksums. This adds a version to the history of the rules, but doesn't reset the state of alerts.
+- The settings of a `Receiver` contain its passwords, so put it into a Secret.
+- Before you switch from files, let Grafana delete the old objects with the `delete...` lists of the files. An object
+  with the same title would otherwise be rejected.
+
+### Organizations
+
+Provisioners that use the API can work on another organization of Grafana than the first one:
+
+```yaml
+provisioners:
+  - type: dashboards
+  - type: dashboards
+    name: dashboards-team
+    labelSelector: grafana_dashboard_team
+    organization: {id: 2}
+```
+
+The organization has to exist, the sidecar doesn't create it. Until then, Grafana rejects the objects and the sidecar
+tries again, but Grafana itself starts. Provisioners that write files don't have this setting. Set `orgId` in the files
+instead, and note that Grafana doesn't start if such an organization is missing.
+
+The user of the sidecar needs access to the organization. For the
+[service account token](#service-account-token), this gives it the admin role in all organizations:
+
+```ini
+[auth.jwt]
+org_attribute_path = aud
+org_mapping = grafana:*:Admin
+```
 
 ### Credentials
 
@@ -400,7 +467,7 @@ The list `dashboards` of the provisioner replaces the init container `download-d
 
 ```sh
 make lint test
-make e2e   # Needs Docker. Runs the image against a Kubernetes API server and Grafana.
+make e2e   # Needs Docker. Uses Testcontainers to run the image with a Kubernetes API server and Grafana.
 ```
 
 ## License

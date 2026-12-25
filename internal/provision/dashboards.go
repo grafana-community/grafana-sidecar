@@ -14,7 +14,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/json"
 	"k8s.io/client-go/dynamic"
@@ -76,15 +75,19 @@ type wantedDashboard struct {
 
 // NewDashboards creates a Dashboards provisioner.
 func NewDashboards(
-	cfg *config.Provisioner, downloads config.Downloads, namespace string, api API, logger *slog.Logger,
+	cfg *config.Provisioner, downloads config.Downloads, api API, logger *slog.Logger,
 ) *Dashboards {
 	d := &Dashboards{
 		cfg:       cfg,
 		downloads: downloads,
 		client:    download.New(downloads),
-		manifests: NewManifests(cfg, namespace, api, logger),
+		manifests: NewManifests(cfg, api, logger),
 		logger:    logger,
 	}
+
+	// Grafana migrates old dashboards, but its validation expects the result of
+	// that. It rejects panels with a data source given by name, for example.
+	d.manifests.fieldValidation = metav1.FieldValidationIgnore
 
 	for i := range cfg.Dashboards {
 		c := &cfg.Dashboards[i]
@@ -237,6 +240,10 @@ func parseDashboard(s *dashboardSource) (*wantedDashboard, error) {
 	} else {
 		manifest.SetAPIVersion(dashboardKind.GroupVersion().String())
 
+		if isV2Spec(content) {
+			manifest.SetAPIVersion(dashboardGroup + "/v2")
+		}
+
 		if uid, ok := content["uid"].(string); ok {
 			manifest.SetName(uid)
 		}
@@ -265,10 +272,8 @@ func parseDashboard(s *dashboardSource) (*wantedDashboard, error) {
 	}
 
 	annotations[sourceAnnotation] = s.origin
-	// Grafana rejects changes in the UI if a dashboard has a manager. It only
-	// knows a fixed set of them.
-	annotations[grafanaPrefix+"managedBy"] = "kubectl"
-	annotations[grafanaPrefix+"managerId"] = managedByValue
+	annotations[managerKindAnnotation] = managerKind
+	annotations[managerIDAnnotation] = managedByValue
 	manifest.SetAnnotations(annotations)
 
 	return &wantedDashboard{manifest: manifest, folder: folder}, nil
@@ -295,9 +300,7 @@ func (d *Dashboards) Publish(ctx context.Context) (bool, error) {
 		return false, err
 	}
 
-	owned := labels.SelectorFromSet(labels.Set{managedByLabel: managedByValue, provisionerLabel: d.cfg.Name})
-
-	items, err := listAll(ctx, client, owned.String())
+	items, err := listAll(ctx, client, d.manifests.selector().String())
 	if err != nil {
 		return false, fmt.Errorf("list dashboards: %w", err)
 	}
@@ -305,7 +308,7 @@ func (d *Dashboards) Publish(ctx context.Context) (bool, error) {
 	existing := make(map[string]*unstructured.Unstructured, len(items))
 	for i := range items {
 		// Don't rely on the server for the decision to delete something.
-		if owned.Matches(labels.Set(items[i].GetLabels())) {
+		if d.manifests.owns(dashboardKind.GroupKind(), &items[i]) {
 			existing[items[i].GetName()] = &items[i]
 		}
 	}
@@ -499,6 +502,15 @@ func (d *Dashboards) Resync() time.Duration {
 	}
 
 	return resync
+}
+
+// isV2Spec reports whether content is the spec of a dashboard with the V2
+// schema. Classic dashboards have panels or rows instead.
+func isV2Spec(content map[string]any) bool {
+	_, hasElements := content["elements"].(map[string]any)
+	_, hasLayout := content["layout"].(map[string]any)
+
+	return hasElements && hasLayout
 }
 
 func isDashboardObject(content map[string]any) bool {

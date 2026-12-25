@@ -42,7 +42,7 @@ func newDashboards(t *testing.T, client *fake.FakeDynamicClient, change func(*co
 		change(p)
 	}
 
-	return NewDashboards(p, cfg.Downloads, "default", &fakeAPI{client}, slog.New(slog.DiscardHandler))
+	return NewDashboards(p, cfg.Downloads, &fakeAPI{client}, slog.New(slog.DiscardHandler))
 }
 
 func syncDashboards(t *testing.T, d *Dashboards, objects ...kube.Object) bool {
@@ -100,6 +100,12 @@ func TestDashboardsLifecycle(t *testing.T) {
 	assert.Equal(t, map[string]any{"title": "A", "schemaVersion": int64(41)}, got["a"].Object["spec"])
 	assert.Equal(t, "kubectl", got["a"].GetAnnotations()["grafana.app/managedBy"])
 	assert.Empty(t, got["a"].GetAnnotations()["grafana.app/folder"])
+
+	for _, action := range client.Actions() {
+		if create, ok := action.(clienttesting.CreateActionImpl); ok {
+			assert.Equal(t, metav1.FieldValidationIgnore, create.CreateOptions.FieldValidation)
+		}
+	}
 
 	// Nothing to do, and no request per dashboard.
 	client.ClearActions()
@@ -219,6 +225,20 @@ func TestDashboardsObject(t *testing.T) {
 		[]byte(`{"apiVersion":"dashboard.grafana.app/v2","kind":"Dashboard","spec":{"title":"Old"}}`))
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"apiVersion":"dashboard.grafana.app/v2","kind":"Dashboard","spec":{"title":"New"}}`, string(raw))
+}
+
+func TestDashboardVersions(t *testing.T) {
+	t.Parallel()
+
+	for content, want := range map[string]string{
+		`{"title":"x","panels":[]}`:                                                              "dashboard.grafana.app/v1",
+		`{"title":"x","elements":{},"layout":{"kind":"GridLayout"}}`:                             "dashboard.grafana.app/v2",
+		`{"apiVersion":"dashboard.grafana.app/v2beta1","kind":"Dashboard","spec":{"title":"x"}}`: "dashboard.grafana.app/v2beta1",
+	} {
+		got, err := parseDashboard(&dashboardSource{data: []byte(content)})
+		require.NoError(t, err)
+		assert.Equal(t, want, got.manifest.GetAPIVersion())
+	}
 }
 
 func TestDashboardsDownload(t *testing.T) {

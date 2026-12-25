@@ -134,9 +134,9 @@ func newEngine(
 			log.Info("Skipping provisioner, because it needs a running Grafana")
 			continue
 		case p.Type == config.TypeDashboards && !p.WritesFiles():
-			provisioner = provision.NewDashboards(p, cfg.Downloads, cfg.Grafana.Namespace, grafanaClient, log)
+			provisioner = provision.NewDashboards(p, cfg.Downloads, grafanaClient, log)
 		case !p.WritesFiles():
-			provisioner = provision.NewManifests(p, cfg.Grafana.Namespace, grafanaClient, log)
+			provisioner = provision.NewManifests(p, grafanaClient, log)
 		default:
 			var reloader provision.Reloader
 			if !once {

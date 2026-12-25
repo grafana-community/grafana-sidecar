@@ -47,6 +47,27 @@ const (
 	KindRepository = "Repository"
 )
 
+// API groups of Grafana's alerting.
+const (
+	AlertingNotificationsGroup = "notifications.alerting.grafana.app"
+	AlertingRulesGroup         = "rules.alerting.grafana.app"
+	KindRuleSequence           = "RuleSequence"
+)
+
+// alertingResources are in the order of their dependencies. Only the kinds
+// that have to exist for others come from another group.
+var alertingResources = []GroupKind{
+	{Group: "folder.grafana.app", Kind: "Folder"},
+	{Group: AlertingNotificationsGroup, Kind: "TemplateGroup"},
+	{Group: AlertingNotificationsGroup, Kind: "TimeInterval"},
+	{Group: AlertingNotificationsGroup, Kind: "Receiver"},
+	{Group: AlertingNotificationsGroup, Kind: "InhibitionRule"},
+	{Group: AlertingNotificationsGroup, Kind: "RoutingTree"},
+	{Group: AlertingRulesGroup, Kind: "RecordingRule"},
+	{Group: AlertingRulesGroup, Kind: "AlertRule"},
+	{Group: AlertingRulesGroup, Kind: KindRuleSequence},
+}
+
 // typeOrder is the order in which provisioners are handled. It follows Grafana,
 // which provisions data sources first and dashboards last at startup.
 var typeOrder = []Type{
@@ -79,13 +100,14 @@ var fileTypes = map[Type]fileDefaults{
 	},
 }
 
-// Target is where dashboards go.
+// Target is where dashboards and alerting resources go.
 type Target string
 
 const (
-	// TargetAPI sends dashboards to the API of Grafana, which has to be 13.4 or later.
+	// TargetAPI uses the API of Grafana, which has to be 13.4 or later. It is the
+	// default for dashboards.
 	TargetAPI Target = "api"
-	// TargetFiles writes dashboards to files for a dashboard provider.
+	// TargetFiles writes provisioning files. It is the default for alerting.
 	TargetFiles Target = "files"
 )
 
@@ -142,9 +164,6 @@ type Grafana struct {
 	CAFile             string          `json:"caFile"`
 	InsecureSkipVerify bool            `json:"insecureSkipVerify"`
 	Timeout            metav1.Duration `json:"timeout"`
-	// Namespace is the Grafana API namespace manifests are applied to:
-	// "default" for organization 1, "org-<id>" for the others.
-	Namespace string `json:"namespace"`
 }
 
 // Kubernetes configures the Kubernetes API client.
@@ -183,7 +202,7 @@ type Provisioner struct {
 	Method        Method          `json:"method"`
 	PollInterval  metav1.Duration `json:"pollInterval"`
 
-	// Target is only for dashboards. All other types have only one.
+	// Target is only for dashboards and alerting. All other types have only one.
 	Target Target `json:"target"`
 
 	// Folder is a folder on disk, or in Grafana for TargetAPI.
@@ -204,6 +223,7 @@ type Provisioner struct {
 	Resources []GroupKind `json:"resources"`
 
 	// Settings of provisioners that use the API.
+	Organization   Organization     `json:"organization"`
 	Prune          *bool            `json:"prune"`
 	ResyncInterval *metav1.Duration `json:"resyncInterval"`
 }
@@ -215,6 +235,22 @@ type Reload struct {
 	// therefore reads the files anyway.
 	Initial *bool  `json:"initial"`
 	Path    string `json:"path"`
+}
+
+// Organization selects an organization of Grafana, which has to exist. It is an
+// object, so that there can be other ways to select or create one.
+type Organization struct {
+	// ID is 1 by default, which is the organization that always exists.
+	ID int `json:"id"`
+}
+
+// Namespace returns the namespace of the organization in the API of Grafana.
+func (o Organization) Namespace() string {
+	if o.ID == 1 {
+		return "default"
+	}
+
+	return fmt.Sprintf("org-%d", o.ID)
 }
 
 // Dashboard is a dashboard to download from grafana.com or any other URL.
@@ -313,7 +349,6 @@ func (c *Config) setDefaults(podNamespace string) {
 	setDefault(&c.Grafana.URL, "http://localhost:3000")
 	setDefault(&c.Grafana.TokenHeader, "Authorization")
 	setDefault(&c.Grafana.Timeout.Duration, time.Minute)
-	setDefault(&c.Grafana.Namespace, "default")
 	setDefault(&c.Sync.Debounce.Duration, time.Second)
 	setDefault(&c.Sync.MaxDelay.Duration, 10*time.Second)
 	setDefault(&c.Downloads.Timeout.Duration, 10*time.Second)
@@ -343,6 +378,14 @@ func (p *Provisioner) setDefaults(podNamespace string) {
 	if p.Type == TypeDashboards {
 		setDefault(&p.Target, TargetAPI)
 		setDefault(&p.FolderAnnotation, DefaultFolderAnnotation)
+	}
+
+	if p.Type == TypeAlerting {
+		setDefault(&p.Target, TargetFiles)
+
+		if p.Target == TargetAPI && len(p.Resources) == 0 {
+			p.Resources = slices.Clone(alertingResources)
+		}
 	}
 
 	defaults := fileTypes[p.Type]
@@ -380,6 +423,7 @@ func (p *Provisioner) setDefaults(podNamespace string) {
 		}
 	}
 
+	setDefault(&p.Organization.ID, 1)
 	setDefault(&p.LabelSelector, "grafana_manifest")
 	setDefault(&p.Resource, ResourceBoth)
 
@@ -494,7 +538,7 @@ func (p *Provisioner) validate() []error {
 		}
 	}
 
-	if (p.Type == TypeDashboards) != (p.Target != "") || (p.Target != "" && p.Target != TargetAPI && p.Target != TargetFiles) {
+	if (p.Type == TypeDashboards || p.Type == TypeAlerting) != (p.Target != "") || (p.Target != "" && p.Target != TargetAPI && p.Target != TargetFiles) {
 		errs = append(errs, fmt.Errorf("target %q is not supported for type %s", p.Target, p.Type))
 	}
 
@@ -534,6 +578,10 @@ func (p *Provisioner) validateFiles() []error {
 
 	if !strings.HasPrefix(p.Reload.Path, "/") {
 		errs = append(errs, fmt.Errorf("reload.path %q must start with /", p.Reload.Path))
+	}
+
+	if p.Organization != (Organization{}) {
+		errs = append(errs, errors.New("organization is only supported with the API, use the orgId in the files instead"))
 	}
 
 	if len(p.Resources) > 0 || p.Prune != nil || p.ResyncInterval != nil {
@@ -623,6 +671,10 @@ func (p *Provisioner) validateManifests() []error {
 // validateAPI checks what all provisioners that use the API have in common.
 func (p *Provisioner) validateAPI() []error {
 	var errs []error
+
+	if p.Organization.ID < 1 {
+		errs = append(errs, errors.New("organization.id must be positive"))
+	}
 
 	if p.ResyncInterval.Duration < 0 {
 		errs = append(errs, errors.New("resyncInterval must not be negative"))

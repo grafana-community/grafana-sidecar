@@ -39,13 +39,14 @@ func (f *fakeAPI) Dynamic() dynamic.Interface                               { re
 func (f *fakeAPI) ResourceName(_ context.Context, _, _, kind string) (string, error) {
 	return map[string]string{
 		"Repository": "repositories", "Connection": "connections", "Dashboard": "dashboards", "Folder": "folders",
+		"Receiver": "receivers", "AlertRule": "alertrules",
 	}[kind], nil
 }
 
 func newManifests(t *testing.T, existing ...runtime.Object) (*Manifests, *fake.FakeDynamicClient) {
 	t.Helper()
 
-	cfg, err := config.Parse([]byte("provisioners: [{type: repositories}]"), "default")
+	cfg, err := config.Parse([]byte("provisioners: [{type: repositories, organization: {id: 2}}]"), "default")
 	require.NoError(t, err)
 
 	client := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
@@ -53,7 +54,7 @@ func newManifests(t *testing.T, existing ...runtime.Object) (*Manifests, *fake.F
 			repositories: "RepositoryList", connections: "ConnectionList",
 		}, existing...)
 
-	return NewManifests(&cfg.Provisioners[0], "org-2", &fakeAPI{client}, slog.New(slog.DiscardHandler)), client
+	return NewManifests(&cfg.Provisioners[0], &fakeAPI{client}, slog.New(slog.DiscardHandler)), client
 }
 
 func repository(name, title, token string) string {
