@@ -14,12 +14,13 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
+	metadatafake "k8s.io/client-go/metadata/fake"
 	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/grafana-community/grafana-sidecar/internal/config"
 )
 
-func meta(ns, name string, age time.Duration) metav1.ObjectMeta {
+func objectMeta(ns, name string, age time.Duration) metav1.ObjectMeta {
 	return metav1.ObjectMeta{
 		Namespace: ns, Name: name, Labels: map[string]string{"grafana_dashboard": "1"}, ResourceVersion: "1",
 		CreationTimestamp: metav1.NewTime(time.Unix(1e9, 0).Add(-age)),
@@ -44,6 +45,34 @@ func names(objects []Object) []string {
 	return result
 }
 
+// newClient returns a client for objects, of which the metadata API has no
+// content.
+func newClient(t *testing.T, objects ...runtime.Object) (*Client, *metadatafake.FakeMetadataClient) {
+	t.Helper()
+
+	scheme := metadatafake.NewTestScheme()
+	require.NoError(t, metav1.AddMetaToScheme(scheme))
+
+	partial := make([]runtime.Object, 0, len(objects))
+
+	for _, object := range objects {
+		switch o := object.(type) {
+		case *corev1.ConfigMap:
+			partial = append(partial, &metav1.PartialObjectMetadata{
+				APIVersion: "v1", Kind: "ConfigMap", ObjectMeta: o.ObjectMeta,
+			})
+		case *corev1.Secret:
+			partial = append(partial, &metav1.PartialObjectMetadata{
+				APIVersion: "v1", Kind: "Secret", ObjectMeta: o.ObjectMeta,
+			})
+		}
+	}
+
+	meta := metadatafake.NewSimpleMetadataClient(scheme, partial...)
+
+	return &Client{Content: fake.NewClientset(objects...), Metadata: meta}, meta
+}
+
 func eventually(t *testing.T, check func() bool) {
 	t.Helper()
 	require.Eventually(t, check, 5*time.Second, 5*time.Millisecond)
@@ -56,13 +85,13 @@ func TestSources(t *testing.T) {
 		t.Run(method, func(t *testing.T) {
 			t.Parallel()
 
-			other := meta("a", "unlabelled", 0)
+			other := objectMeta("a", "unlabelled", 0)
 			other.Labels = nil
 
-			client := fake.NewClientset(
-				&corev1.ConfigMap{ObjectMeta: meta("a", "new", time.Hour), Data: map[string]string{"k": "v"}},
-				&corev1.Secret{ObjectMeta: meta("a", "old", 2*time.Hour), Data: map[string][]byte{"k": []byte("v")}},
-				&corev1.ConfigMap{ObjectMeta: meta("b", "elsewhere", 0)},
+			client, meta := newClient(t,
+				&corev1.ConfigMap{ObjectMeta: objectMeta("a", "new", time.Hour), Data: map[string]string{"k": "v"}},
+				&corev1.Secret{ObjectMeta: objectMeta("a", "old", 2*time.Hour), Data: map[string][]byte{"k": []byte("v")}},
+				&corev1.ConfigMap{ObjectMeta: objectMeta("b", "elsewhere", 0)},
 				&corev1.ConfigMap{ObjectMeta: other},
 			)
 
@@ -79,12 +108,27 @@ func TestSources(t *testing.T) {
 
 			eventually(t, sources.HasSynced)
 			assert.Equal(t, []string{"a/secret/old", "a/configmap/new"}, names(sources.Objects()))
-			assert.Equal(t, "v", string(sources.Objects()[0].Binary["k"]))
-			assert.Equal(t, "v", sources.Objects()[1].Text["k"])
+
+			old := sources.Objects()[0]
+
+			for _, object := range sources.Objects() {
+				content, err := object.Load(t.Context())
+				require.NoError(t, err)
+
+				data, err := content.Bytes("k")
+				require.NoError(t, err)
+				assert.Equal(t, "v", string(data))
+			}
 
 			before := changes.Load()
 
-			require.NoError(t, client.CoreV1().Secrets("a").Delete(t.Context(), "old", metav1.DeleteOptions{}))
+			require.NoError(t, client.Content.CoreV1().Secrets("a").Delete(t.Context(), "old", metav1.DeleteOptions{}))
+
+			_, err = old.Load(t.Context())
+			require.ErrorIs(t, err, ErrGone)
+
+			require.NoError(t, meta.Resource(corev1.SchemeGroupVersion.WithResource("secrets")).Namespace("a").
+				Delete(t.Context(), "old", metav1.DeleteOptions{}))
 			eventually(t, func() bool { return changes.Load() > before && len(sources.Objects()) == 1 })
 		})
 	}
@@ -93,10 +137,10 @@ func TestSources(t *testing.T) {
 func TestSourcesByName(t *testing.T) {
 	t.Parallel()
 
-	client := fake.NewClientset(
-		&corev1.ConfigMap{ObjectMeta: meta("a", "x", 0)},
-		&corev1.Secret{ObjectMeta: meta("a", "x", 0)},
-		&corev1.ConfigMap{ObjectMeta: meta("a", "y", 0)},
+	client, meta := newClient(t,
+		&corev1.ConfigMap{ObjectMeta: objectMeta("a", "x", 0)},
+		&corev1.Secret{ObjectMeta: objectMeta("a", "x", 0)},
+		&corev1.ConfigMap{ObjectMeta: objectMeta("a", "y", 0)},
 	)
 
 	p := provisioner(t, ", method: poll, names: [configmap/x, b/secret/x, missing]")
@@ -109,7 +153,7 @@ func TestSourcesByName(t *testing.T) {
 	eventually(t, sources.HasSynced)
 	assert.Equal(t, []string{"a/configmap/x"}, names(sources.Objects()))
 
-	for _, action := range client.Actions() {
+	for _, action := range meta.Actions() {
 		assert.Equal(t, "get", action.GetVerb(), "no permission to list is needed")
 	}
 }
@@ -132,12 +176,12 @@ func TestSourcesStayUnsyncedWithoutPermission(t *testing.T) {
 	t.Parallel()
 
 	for _, method := range []string{"watch", "poll"} {
-		client := fake.NewClientset()
+		client, meta := newClient(t)
 		forbidden := func(clienttesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "", nil)
 		}
 
-		client.PrependReactor("list", "secrets", forbidden)
+		meta.PrependReactor("list", "secrets", forbidden)
 
 		var failures atomic.Int32
 

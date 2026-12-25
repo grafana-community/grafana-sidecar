@@ -417,8 +417,9 @@ place, and `reload.initial: false` avoids a needless reload.
 
 - The image is based on distroless and runs as user 65532. If other containers share its volumes, set `fsGroup` or run it
   with the user of Grafana, `runAsUser: 472`.
-- `GOMEMLIMIT` is set to 90 % of the memory limit of the container, unless the variable is set. The content of all
-  ConfigMaps and Secrets is kept in memory, so the limit has to be well above their total size.
+- `GOMEMLIMIT` is set to 90 % of the memory limit of the container, unless the variable is set. The sidecar
+  only watches the metadata of ConfigMaps and Secrets, and reads their content one by one when they change. With 500
+  dashboards of 40 KB each, it needs less than 50 MB. Downloaded dashboards and manifests are kept in memory.
 - `/readyz` and `/healthz` succeed after the first sync to disk. They don't depend on Grafana.
 - `/livez` succeeds while the process runs. Use this one for liveness probes.
 - `/metrics` has Prometheus metrics with the prefix `grafana_sidecar_`.

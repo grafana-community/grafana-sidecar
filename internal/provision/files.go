@@ -3,10 +3,10 @@ package provision
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -38,6 +38,7 @@ type Files struct {
 	logger    *slog.Logger
 
 	dashboards map[string]download.Request
+	objects    objectCache[[]file]
 	refresh    bool
 	skipReload bool
 }
@@ -87,19 +88,37 @@ func NewFiles(
 
 type file struct {
 	path string
-	data []byte
-	// compressed is set if the content is gzipped, but the file isn't.
-	compressed bool
-	// download is the key of the download that provides the data, if any.
+	sum  [sha256.Size]byte
+	// Either object and key provide the content, or a download.
+	object   *kube.Object
+	key      string
 	download string
 	request  download.Request
+	// compressed is set if the content is gzipped, but the file isn't.
+	compressed bool
+	// broken is set if the content can't be decompressed.
+	broken bool
 	// origin describes for logs and errors where the file comes from.
 	origin string
 }
 
-// Stage writes all files. It is idempotent.
+func (f *file) convert(data []byte) ([]byte, error) {
+	if f.compressed {
+		return decompress(data)
+	}
+
+	return data, nil
+}
+
+// Stage writes all files. It is idempotent. If a resource can't be read, it
+// changes nothing.
 func (f *Files) Stage(ctx context.Context, objects []kube.Object) error {
-	wanted := f.collect(objects)
+	provided, err := f.objects.update(ctx, objects, f.read)
+	if err != nil {
+		return err
+	}
+
+	wanted := f.merge(slices.Concat(provided...))
 
 	requests := map[string]download.Request{}
 	f.refresh = false
@@ -113,41 +132,42 @@ func (f *Files) Stage(ctx context.Context, objects []kube.Object) error {
 
 	downloaded := f.client.FetchAll(ctx, requests)
 
-	desired, keep := make(map[string][]byte, len(wanted)), map[string]bool{}
+	desired, keep := make(map[string]files.File, len(wanted)), map[string]bool{}
 
-	var errs []error
+	var (
+		errs   []error
+		reader objectReader
+	)
 
 	for path, w := range wanted {
-		if w.download != "" {
-			result := downloaded[w.download]
-			w.data = result.Data
+		switch {
+		case w.broken:
+			keep[path] = true
+		case w.download == "":
+			desired[path] = files.File{Sum: w.sum, Read: func() ([]byte, error) {
+				data, err := reader.read(ctx, w.object, w.key)
+				if err != nil {
+					return nil, err
+				}
 
-			if result.Err != nil {
-				errs = append(errs, fmt.Errorf("%s: %w", w.origin, result.Err))
+				return w.convert(data)
+			}}
+		default:
+			data, err := f.downloaded(&w, downloaded[w.download])
+			if err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", w.origin, err))
 			}
 
-			if result.Data == nil {
+			if data == nil {
 				// Keep what an earlier run of the sidecar downloaded.
 				keep[path] = true
-				continue
+			} else {
+				desired[path] = files.Data(data)
 			}
 		}
-
-		if w.compressed {
-			var err error
-			if w.data, err = decompress(w.data); err != nil {
-				f.logger.Error("Skipping key", "source", w.origin, "error", err)
-
-				keep[path] = true
-
-				continue
-			}
-		}
-
-		desired[path] = w.data
 	}
 
-	err := f.target.Apply(desired, keep)
+	err = f.target.Apply(desired, keep)
 
 	var pathErr *files.PathError
 	if err != nil && !errors.As(err, &pathErr) {
@@ -165,26 +185,62 @@ func (f *Files) Stage(ctx context.Context, objects []kube.Object) error {
 	return nil
 }
 
-// collect maps every path to what provides it: a dashboard of the configuration
-// or else the oldest object.
-func (f *Files) collect(objects []kube.Object) map[string]file {
-	wanted := map[string]file{}
+// downloaded returns the content of a file. There can be an error in addition,
+// if an earlier download succeeded.
+func (f *Files) downloaded(w *file, result download.Result) ([]byte, error) {
+	if result.Data == nil {
+		return nil, result.Err
+	}
+
+	data, err := w.convert(result.Data)
+
+	return data, errors.Join(result.Err, err)
+}
+
+// merge decides which file is used for every path: a dashboard of the
+// configuration or else that of the oldest object.
+func (f *Files) merge(provided []file) map[string]file {
+	wanted := make(map[string]file, len(f.dashboards)+len(provided))
 
 	for path, req := range f.dashboards {
 		wanted[path] = file{path: path, download: "dashboard " + path, request: req, origin: "dashboard " + path}
 	}
 
-	add := func(obj *kube.Object, key string, data []byte) {
-		w := file{data: data, origin: fmt.Sprintf("key %s of %s", key, obj)}
+	for _, w := range provided {
+		if other, ok := wanted[w.path]; ok {
+			f.logger.Warn("The same file is provided more than once",
+				"path", w.path, "used", other.origin, "ignored", w.origin)
+
+			continue
+		}
+
+		wanted[w.path] = w
+	}
+
+	return wanted
+}
+
+// read returns the files that an object provides, but not their content.
+func (f *Files) read(obj *kube.Object, content kube.Content) []file {
+	owner, keys := *obj, content.Keys()
+	if len(keys) == 0 {
+		f.logger.Warn("Resource has no data", "resource", obj.String())
+	}
+
+	result := make([]file, 0, len(keys))
+
+	for _, key := range keys {
+		w := file{object: &owner, key: key, origin: fmt.Sprintf("key %s of %s", key, obj)}
+		data, _ := content.Bytes(key) //nolint:errcheck // The key exists.
 		filename := key
 
 		if name, ok := strings.CutSuffix(key, urlSuffix); ok && *f.downloads.Enabled {
-			w.request.URL, w.data, filename = string(data), nil, name
+			w.request.URL, filename = string(data), name
 			w.download = "url " + w.request.URL
 
 			if strings.TrimSpace(w.request.URL) == "" {
 				f.logger.Error("Skipping key without a URL", "resource", obj.String(), "key", key)
-				return
+				continue
 			}
 		}
 
@@ -200,35 +256,23 @@ func (f *Files) collect(objects []kube.Object) map[string]file {
 		var err error
 		if w.path, err = f.target.Resolve(f.folder(obj), filename); err != nil {
 			f.logger.Error("Skipping key", "resource", obj.String(), "key", key, "error", err)
-			return
+			continue
 		}
 
-		if other, ok := wanted[w.path]; ok {
-			f.logger.Warn("The same file is provided more than once",
-				"path", w.path, "used", other.origin, "ignored", w.origin)
+		if w.download == "" {
+			if data, err = w.convert(data); err != nil {
+				f.logger.Error("Keeping the last version of a broken file", "source", w.origin, "error", err)
 
-			return
+				w.broken = true
+			}
+
+			w.sum = sha256.Sum256(data)
 		}
 
-		wanted[w.path] = w
+		result = append(result, w)
 	}
 
-	for i := range objects {
-		obj := &objects[i]
-		if len(obj.Text)+len(obj.Binary) == 0 {
-			f.logger.Warn("Resource has no data", "resource", obj.String())
-		}
-
-		for _, key := range slices.Sorted(maps.Keys(obj.Text)) {
-			add(obj, key, []byte(obj.Text[key]))
-		}
-
-		for _, key := range slices.Sorted(maps.Keys(obj.Binary)) {
-			add(obj, key, obj.Binary[key])
-		}
-	}
-
-	return wanted
+	return result
 }
 
 func (f *Files) folder(obj *kube.Object) string {

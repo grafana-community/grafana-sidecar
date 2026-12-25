@@ -20,7 +20,6 @@ import (
 	"github.com/KimMachineGun/automemlimit/memlimit"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
-	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 
 	"github.com/grafana-community/grafana-sidecar/internal/config"
@@ -112,7 +111,7 @@ func newEngine(
 	cfg *config.Config, once bool, registry prometheus.Registerer, logger *slog.Logger,
 ) (*sidecar.Engine, error) {
 	var (
-		kubeClient kubernetes.Interface
+		kubeClient *kube.Client
 		err        error
 	)
 

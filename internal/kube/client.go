@@ -7,14 +7,22 @@ import (
 	"strings"
 
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/metadata"
 	"k8s.io/client-go/tools/clientcmd"
 )
 
 const namespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 
+// Client reads metadata and content separately, because the content of all
+// objects together can be large.
+type Client struct {
+	Content  kubernetes.Interface
+	Metadata metadata.Interface
+}
+
 // NewClient uses KUBECONFIG or ~/.kube/config if present and the service
 // account of the pod otherwise.
-func NewClient(insecureSkipVerify bool) (kubernetes.Interface, error) {
+func NewClient(insecureSkipVerify bool) (*Client, error) {
 	cfg, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
 		clientcmd.NewDefaultClientConfigLoadingRules(), nil).ClientConfig()
 	if err != nil {
@@ -30,12 +38,20 @@ func NewClient(insecureSkipVerify bool) (kubernetes.Interface, error) {
 		cfg.CAFile = ""
 	}
 
-	client, err := kubernetes.NewForConfig(cfg)
+	// Every object needs a request at startup. The API server has its own limits.
+	cfg.QPS = -1
+
+	content, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("create Kubernetes client: %w", err)
 	}
 
-	return client, nil
+	meta, err := metadata.NewForConfig(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("create Kubernetes metadata client: %w", err)
+	}
+
+	return &Client{Content: content, Metadata: meta}, nil
 }
 
 // PodNamespace returns the namespace the sidecar runs in, or "" if unknown.

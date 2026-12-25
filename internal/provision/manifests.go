@@ -22,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/metadata"
 	"sigs.k8s.io/yaml"
 
 	"github.com/grafana-community/grafana-sidecar/internal/config"
@@ -40,8 +41,7 @@ const (
 	// grafanaPrefix marks labels and annotations that Grafana sets itself.
 	grafanaPrefix = "grafana.app/"
 
-	// Grafana sends whole objects in a list, so this limits the memory.
-	listLimit = 100
+	listLimit = 500
 
 	maxErrors = 5
 )
@@ -56,6 +56,7 @@ type API interface {
 	PreferredVersion(ctx context.Context, group string) (string, error)
 	ResourceName(ctx context.Context, group, version, kind string) (string, error)
 	Dynamic() dynamic.Interface
+	Metadata() metadata.Interface
 }
 
 // Manifests applies Grafana API objects found in resources. Objects it created
@@ -66,6 +67,8 @@ type Manifests struct {
 	grafana   API
 	logger    *slog.Logger
 
+	contents objectCache[manifestSource]
+	// manifests is nil until all resources have been read once.
 	manifests map[schema.GroupKind]map[string]*unstructured.Unstructured
 	// complete is false if a manifest is invalid. It might belong to an existing
 	// object then, so nothing is deleted.
@@ -77,13 +80,27 @@ type Manifests struct {
 	fieldValidation string
 }
 
+type manifestSource struct {
+	object  kube.Object
+	content kube.Content
+}
+
 // NewManifests creates a Manifests provisioner.
 func NewManifests(cfg *config.Provisioner, api API, logger *slog.Logger) *Manifests {
 	return &Manifests{cfg: cfg, namespace: cfg.Organization.Namespace(), grafana: api, logger: logger, applied: map[string]applied{}}
 }
 
-// Stage parses all manifests. Invalid ones are logged and skipped.
-func (m *Manifests) Stage(_ context.Context, objects []kube.Object) error { //nolint:unparam // Implements an interface.
+// Stage parses all manifests. Invalid ones are logged and skipped. If a resource
+// can't be read, it changes nothing.
+func (m *Manifests) Stage(ctx context.Context, objects []kube.Object) error {
+	// The content stays in memory, because every sync needs it.
+	parts, err := m.contents.update(ctx, objects, func(obj *kube.Object, content kube.Content) manifestSource {
+		return manifestSource{object: *obj, content: content}
+	})
+	if err != nil {
+		return err
+	}
+
 	m.complete = true
 	m.manifests = make(map[schema.GroupKind]map[string]*unstructured.Unstructured, len(m.cfg.Resources))
 
@@ -91,15 +108,10 @@ func (m *Manifests) Stage(_ context.Context, objects []kube.Object) error { //no
 		m.manifests[schema.GroupKind{Group: r.Group, Kind: r.Kind}] = map[string]*unstructured.Unstructured{}
 	}
 
-	for i := range objects {
-		obj := &objects[i]
-
-		for _, key := range slices.Sorted(maps.Keys(obj.Text)) {
-			m.add(obj, key, []byte(obj.Text[key]))
-		}
-
-		for _, key := range slices.Sorted(maps.Keys(obj.Binary)) {
-			m.add(obj, key, obj.Binary[key])
+	for i := range parts {
+		for _, key := range parts[i].content.Keys() {
+			data, _ := parts[i].content.Bytes(key) //nolint:errcheck // The key exists.
+			m.add(&parts[i].object, key, data)
 		}
 	}
 
@@ -178,6 +190,10 @@ func (m *Manifests) addManifest(manifest *unstructured.Unstructured) error {
 // objects without a manifest in the reverse order. It returns whether anything
 // changed.
 func (m *Manifests) Publish(ctx context.Context) (bool, error) {
+	if m.manifests == nil {
+		return false, nil
+	}
+
 	changed, err := m.applyAll(ctx)
 	if err != nil || !*m.cfg.Prune {
 		// After an error, an object without manifest might still be needed.
@@ -224,7 +240,7 @@ func (m *Manifests) applyAll(ctx context.Context) (bool, error) {
 				continue
 			}
 
-			applied, err := m.apply(ctx, manifest, plurals)
+			applied, err := m.apply(ctx, manifest, "", plurals)
 			changed = changed || applied
 
 			if isFatal(err) {
@@ -260,8 +276,10 @@ func isFatal(err error) bool {
 		errors.Is(err, grafana.ErrUnavailable)
 }
 
+// apply creates or updates an object. Without sum, a checksum of the manifest
+// is used to detect changes.
 func (m *Manifests) apply(
-	ctx context.Context, manifest *unstructured.Unstructured, plurals map[schema.GroupVersionKind]string,
+	ctx context.Context, manifest *unstructured.Unstructured, sum string, plurals map[schema.GroupVersionKind]string,
 ) (bool, error) {
 	gvk := manifest.GroupVersionKind()
 
@@ -279,12 +297,12 @@ func (m *Manifests) apply(
 		plurals[gvk] = plural
 	}
 
-	client := m.grafana.Dynamic().Resource(gvk.GroupVersion().WithResource(plural)).Namespace(m.namespace)
+	client := m.objects(gvk.GroupVersion().WithResource(plural))
 	logger := m.logger.With("kind", gvk.Kind, "name", manifest.GetName())
 
 	existing, err := client.Get(ctx, manifest.GetName(), metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		err = m.create(ctx, client, manifest, logger)
+		err = m.create(ctx, client, manifest, sum, logger)
 		if !apierrors.IsAlreadyExists(err) {
 			return err == nil, err
 		}
@@ -297,7 +315,7 @@ func (m *Manifests) apply(
 		return false, err
 	}
 
-	desired, err := m.desired(manifest, existing)
+	desired, err := m.desired(manifest, existing, sum)
 	if err != nil {
 		return false, err
 	}
@@ -322,9 +340,10 @@ func (m *Manifests) apply(
 }
 
 func (m *Manifests) create(
-	ctx context.Context, client dynamic.ResourceInterface, manifest *unstructured.Unstructured, logger *slog.Logger,
+	ctx context.Context, client dynamic.ResourceInterface, manifest *unstructured.Unstructured, sum string,
+	logger *slog.Logger,
 ) error {
-	desired, err := m.desired(manifest, nil)
+	desired, err := m.desired(manifest, nil, sum)
 	if err != nil {
 		return err
 	}
@@ -347,7 +366,7 @@ func (m *Manifests) create(
 
 // upToDate reports whether existing was made from the same manifest as desired
 // by the same provisioner.
-func upToDate(existing, desired *unstructured.Unstructured) bool {
+func upToDate(existing, desired metav1.Object) bool {
 	have, want := existing.GetAnnotations(), desired.GetAnnotations()
 
 	return existing.GetLabels()[provisionerLabel] == desired.GetLabels()[provisionerLabel] &&
@@ -355,7 +374,7 @@ func upToDate(existing, desired *unstructured.Unstructured) bool {
 }
 
 // desired returns the object to send. existing is nil if it has to be created.
-func (m *Manifests) desired(manifest, existing *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+func (m *Manifests) desired(manifest, existing *unstructured.Unstructured, sum string) (*unstructured.Unstructured, error) {
 	desired := manifest.DeepCopy()
 	delete(desired.Object, "status")
 	desired.SetNamespace(m.namespace)
@@ -367,13 +386,14 @@ func (m *Manifests) desired(manifest, existing *unstructured.Unstructured) (*uns
 		return nil, err
 	}
 
-	rest := maps.Clone(manifest.Object)
-	delete(rest, "secure")
-	delete(rest, "status")
+	if sum == "" {
+		rest := maps.Clone(manifest.Object)
+		delete(rest, "secure")
+		delete(rest, "status")
 
-	specSum, err := checksum(rest)
-	if err != nil {
-		return nil, err
+		if sum, err = checksum(rest); err != nil {
+			return nil, err
+		}
 	}
 
 	lbls, annotations := map[string]string{}, map[string]string{}
@@ -394,16 +414,26 @@ func (m *Manifests) desired(manifest, existing *unstructured.Unstructured) (*uns
 	maps.Copy(lbls, manifest.GetLabels())
 	maps.Copy(annotations, manifest.GetAnnotations())
 
-	lbls[managedByLabel] = managedByValue
-	lbls[provisionerLabel] = m.cfg.Name
-	annotations[specChecksum] = specSum
-	annotations[secureChecksum] = secureSum
+	marks := m.marks(sum, secureSum)
+	maps.Copy(lbls, marks.GetLabels())
+	maps.Copy(annotations, marks.GetAnnotations())
 	m.mark(manifest.GroupVersionKind().GroupKind(), annotations)
 
 	desired.SetLabels(lbls)
 	desired.SetAnnotations(annotations)
 
 	return desired, nil
+}
+
+// noSecure is the checksum of a manifest without secure values.
+var noSecure, _ = checksum(nil) //nolint:errcheck // Always possible.
+
+// marks returns the labels and annotations that upToDate compares.
+func (m *Manifests) marks(specSum, secureSum string) *metav1.PartialObjectMetadata {
+	return &metav1.PartialObjectMetadata{
+		Labels:      map[string]string{managedByLabel: managedByValue, provisionerLabel: m.cfg.Name},
+		Annotations: map[string]string{specChecksum: specSum, secureChecksum: secureSum},
+	}
 }
 
 func copyGrafanaKeys(dst, src map[string]string) {
@@ -425,9 +455,13 @@ func checksum(v any) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// client returns a client for the preferred version of a kind, or nil if
-// Grafana doesn't serve it.
-func (m *Manifests) client(ctx context.Context, kind schema.GroupKind) (dynamic.ResourceInterface, error) {
+func (m *Manifests) objects(gvr schema.GroupVersionResource) dynamic.ResourceInterface {
+	return m.grafana.Dynamic().Resource(gvr).Namespace(m.namespace)
+}
+
+// resource returns the preferred version of a kind, or nil if Grafana doesn't
+// serve it.
+func (m *Manifests) resource(ctx context.Context, kind schema.GroupKind) (*schema.GroupVersionResource, error) {
 	version, err := m.grafana.PreferredVersion(ctx, kind.Group)
 	if err != nil || version == "" {
 		return nil, err
@@ -438,27 +472,10 @@ func (m *Manifests) client(ctx context.Context, kind schema.GroupKind) (dynamic.
 		return nil, err
 	}
 
-	return m.grafana.Dynamic().Resource(kind.WithVersion(version).GroupVersion().WithResource(plural)).
-		Namespace(m.namespace), nil
+	return new(kind.WithVersion(version).GroupVersion().WithResource(plural)), nil
 }
 
 func listAll(ctx context.Context, client dynamic.ResourceInterface, selector string) ([]unstructured.Unstructured, error) {
-	return list(ctx, client, selector, func(*unstructured.Unstructured) {})
-}
-
-// listMetadata drops the content of objects, which can be large.
-func listMetadata(
-	ctx context.Context, client dynamic.ResourceInterface, selector string,
-) ([]unstructured.Unstructured, error) {
-	return list(ctx, client, selector, func(item *unstructured.Unstructured) {
-		delete(item.Object, "spec")
-		delete(item.Object, "status")
-	})
-}
-
-func list(
-	ctx context.Context, client dynamic.ResourceInterface, selector string, transform func(*unstructured.Unstructured),
-) ([]unstructured.Unstructured, error) {
 	var items []unstructured.Unstructured
 
 	opts := metav1.ListOptions{LabelSelector: selector, Limit: listLimit}
@@ -467,10 +484,6 @@ func list(
 		list, err := client.List(ctx, opts)
 		if err != nil {
 			return nil, err
-		}
-
-		for i := range list.Items {
-			transform(&list.Items[i])
 		}
 
 		items = append(items, list.Items...)
@@ -482,11 +495,35 @@ func list(
 	}
 }
 
+// listMetadata leaves out the content of objects, which can be large.
+func (m *Manifests) listMetadata(
+	ctx context.Context, gvr schema.GroupVersionResource, selector string,
+) ([]metav1.PartialObjectMetadata, error) {
+	var items []metav1.PartialObjectMetadata
+
+	client := m.grafana.Metadata().Resource(gvr).Namespace(m.namespace)
+	opts := metav1.ListOptions{LabelSelector: selector, Limit: listLimit}
+
+	for {
+		list, err := client.List(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+
+		items = append(items, list.Items...)
+
+		opts.Continue = list.Continue
+		if opts.Continue == "" {
+			return items, nil
+		}
+	}
+}
+
 func (m *Manifests) prune(ctx context.Context, r config.GroupKind) (bool, error) {
 	kind := schema.GroupKind{Group: r.Group, Kind: r.Kind}
 
-	client, err := m.client(ctx, kind)
-	if err != nil || client == nil {
+	gvr, err := m.resource(ctx, kind)
+	if err != nil || gvr == nil {
 		return false, err
 	}
 
@@ -495,7 +532,7 @@ func (m *Manifests) prune(ctx context.Context, r config.GroupKind) (bool, error)
 		selector = m.selector().String()
 	}
 
-	items, err := listMetadata(ctx, client, selector)
+	items, err := m.listMetadata(ctx, *gvr, selector)
 	if kind == connectionKind && apierrors.IsForbidden(err) && !m.usesConnections() {
 		// Repositories that use an access token work without this permission.
 		m.logger.Warn("Not looking for old connections, because Grafana denied listing them", "error", err)
@@ -528,7 +565,7 @@ func (m *Manifests) prune(ctx context.Context, r config.GroupKind) (bool, error)
 	changed := false
 
 	for _, name := range stale {
-		if err := client.Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		if err := m.objects(*gvr).Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 			errs = append(errs, fmt.Errorf("%s: %w", name, err))
 			continue
 		}
@@ -565,15 +602,15 @@ func (m *Manifests) usesConnections() bool {
 // deletes a repository. An error is returned for these connections, so that
 // they are tried again.
 func (m *Manifests) unusedConnections(ctx context.Context, names []string) ([]string, error) {
-	client, err := m.client(ctx, repositoryKind)
+	gvr, err := m.resource(ctx, repositoryKind)
 	if err != nil {
 		return nil, err
 	}
 
 	var repositories []unstructured.Unstructured
 
-	if client != nil {
-		if repositories, err = listAll(ctx, client, ""); err != nil {
+	if gvr != nil {
+		if repositories, err = listAll(ctx, m.objects(*gvr), ""); err != nil {
 			return nil, fmt.Errorf("find repositories that use a connection: %w", err)
 		}
 	}

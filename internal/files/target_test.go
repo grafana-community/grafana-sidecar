@@ -22,9 +22,9 @@ func newTarget(t *testing.T, folders ...string) *Target {
 func apply(t *testing.T, target *Target, content map[string]string) {
 	t.Helper()
 
-	desired := map[string][]byte{}
+	desired := map[string]File{}
 	for path, data := range content {
-		desired[path] = []byte(data)
+		desired[path] = Data([]byte(data))
 	}
 
 	require.NoError(t, target.Apply(desired, nil))
@@ -110,7 +110,7 @@ func TestApplyPartialFailure(t *testing.T) {
 	target := newTarget(t, dir)
 	a := filepath.Join(dir, "a")
 
-	err := target.Apply(map[string][]byte{a: []byte("1"), filepath.Join(a, "b"): []byte("2")}, nil)
+	err := target.Apply(map[string]File{a: Data([]byte("1")), filepath.Join(a, "b"): Data([]byte("2"))}, nil)
 
 	var pathErr *PathError
 
@@ -126,7 +126,7 @@ func TestSymlinkCanNotEscape(t *testing.T) {
 	target := newTarget(t, dir)
 
 	require.NoError(t, os.Symlink(outside, filepath.Join(dir, "link")))
-	require.Error(t, target.Apply(map[string][]byte{filepath.Join(dir, "link", "a"): nil}, nil))
+	require.Error(t, target.Apply(map[string]File{filepath.Join(dir, "link", "a"): Data(nil)}, nil))
 	assert.NoFileExists(t, filepath.Join(outside, "a"))
 }
 

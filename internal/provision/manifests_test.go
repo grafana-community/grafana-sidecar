@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/metadata"
 	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/grafana-community/grafana-sidecar/internal/config"
@@ -35,6 +36,44 @@ type fakeAPI struct{ client *fake.FakeDynamicClient }
 
 func (f *fakeAPI) PreferredVersion(context.Context, string) (string, error) { return "v0alpha1", nil }
 func (f *fakeAPI) Dynamic() dynamic.Interface                               { return f.client }
+func (f *fakeAPI) Metadata() metadata.Interface                             { return &fakeMetadata{client: f.client} }
+
+// fakeMetadata lists the metadata of the objects of a dynamic client.
+type fakeMetadata struct {
+	metadata.Interface
+	metadata.Getter
+
+	client    dynamic.Interface
+	resource  schema.GroupVersionResource
+	namespace string
+}
+
+func (f *fakeMetadata) Resource(resource schema.GroupVersionResource) metadata.Getter {
+	return &fakeMetadata{client: f.client, resource: resource}
+}
+
+func (f *fakeMetadata) Namespace(namespace string) metadata.ResourceInterface {
+	return &fakeMetadata{client: f.client, resource: f.resource, namespace: namespace}
+}
+
+func (f *fakeMetadata) List(ctx context.Context, opts metav1.ListOptions) (*metav1.PartialObjectMetadataList, error) {
+	list, err := f.client.Resource(f.resource).Namespace(f.namespace).List(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	result := &metav1.PartialObjectMetadataList{}
+
+	for i := range list.Items {
+		item := &list.Items[i]
+		result.Items = append(result.Items, metav1.PartialObjectMetadata{
+			Name: item.GetName(), Namespace: item.GetNamespace(), UID: item.GetUID(), ResourceVersion: item.GetResourceVersion(),
+			Labels: item.GetLabels(), Annotations: item.GetAnnotations(), DeletionTimestamp: item.GetDeletionTimestamp(),
+		})
+	}
+
+	return result, nil
+}
 
 func (f *fakeAPI) ResourceName(_ context.Context, _, _, kind string) (string, error) {
 	return map[string]string{

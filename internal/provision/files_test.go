@@ -45,7 +45,13 @@ func newFiles(t *testing.T, dir string, reloader Reloader, change func(*config.P
 }
 
 func object(name string, data map[string]string) kube.Object {
-	return kube.Object{Kind: config.ResourceConfigMap, Namespace: "ns", Name: name, Text: data}
+	return withContent(kube.Object{Kind: config.ResourceConfigMap, Namespace: "ns", Name: name}, kube.Content{Text: data})
+}
+
+func withContent(obj kube.Object, content kube.Content) kube.Object {
+	obj.Load = func(context.Context) (kube.Content, error) { return content, nil }
+
+	return obj
 }
 
 func assertFile(t *testing.T, want string, path ...string) {
@@ -71,10 +77,10 @@ func TestFilesReloadOnce(t *testing.T) {
 	dir, grafana := t.TempDir(), &fakeReloader{}
 	files := newFiles(t, dir, grafana, nil)
 
-	secret := kube.Object{
-		Kind: config.ResourceSecret, Namespace: "ns", Name: "s", Binary: map[string][]byte{"s.json": {0, 1}},
+	secret := withContent(kube.Object{
+		Kind: config.ResourceSecret, Namespace: "ns", Name: "s",
 		Annotations: map[string]string{config.DefaultFolderAnnotation: "Team"},
-	}
+	}, kube.Content{Binary: map[string][]byte{"s.json": {0, 1}}})
 	objects := []kube.Object{object("a", map[string]string{"a.json": "a", "b.json": "b"}), secret}
 
 	require.NoError(t, files.Stage(t.Context(), objects))
@@ -141,6 +147,13 @@ func TestFilesOnce(t *testing.T) {
 	require.NoError(t, files.Stage(t.Context(), objects))
 	assert.False(t, publish(t, files))
 	assert.Empty(t, grafana.paths)
+
+	// Something changes before the regular container starts. Grafana may have
+	// read the old files already, so even without an initial reload it needs one.
+	files = newFiles(t, dir, grafana, func(p *config.Provisioner) { p.Reload.Initial = new(false) })
+	require.NoError(t, files.Stage(t.Context(), []kube.Object{object("a", map[string]string{"a": "2"})}))
+	assert.True(t, publish(t, files))
+	assert.Len(t, grafana.paths, 1)
 }
 
 func TestFilesConflict(t *testing.T) {
@@ -217,14 +230,14 @@ func TestFilesGzip(t *testing.T) {
 
 	dir := t.TempDir()
 	files := newFiles(t, dir, &fakeReloader{}, nil)
-	obj := object("a", nil)
-	obj.Binary = map[string][]byte{"a.json.gz": gzipped(t, "{}"), "b.gz": gzipped(t, "b")}
+	binary := map[string][]byte{"a.json.gz": gzipped(t, "{}"), "b.gz": gzipped(t, "b")}
+	obj := withContent(object("a", nil), kube.Content{Binary: binary})
 
 	require.NoError(t, files.Stage(t.Context(), []kube.Object{obj}))
 	assert.FileExists(t, filepath.Join(dir, "b.gz"), "only JSON is decompressed")
 
 	// The last version is kept.
-	obj.Binary["a.json.gz"] = obj.Binary["a.json.gz"][:15]
+	binary["a.json.gz"] = binary["a.json.gz"][:15]
 
 	require.NoError(t, files.Stage(t.Context(), []kube.Object{obj}))
 

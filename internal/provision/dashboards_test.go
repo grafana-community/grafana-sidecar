@@ -91,10 +91,11 @@ func TestDashboardsLifecycle(t *testing.T) {
 
 	client := newDashboardClient()
 	d := newDashboards(t, client, nil)
-	a := object("a", map[string]string{
+	data := map[string]string{
 		"a.json":    `{"uid":"a","id":7,"version":3,"title":"A","schemaVersion":41}`,
 		"notes.txt": "ignored",
-	})
+	}
+	a := object("a", data)
 	b := object("b", map[string]string{"b.json": `{"title":"B"}`})
 
 	assert.True(t, syncDashboards(t, d, a, b))
@@ -116,7 +117,7 @@ func TestDashboardsLifecycle(t *testing.T) {
 	assert.False(t, syncDashboards(t, d, a, b))
 	assert.Len(t, client.Actions(), 1)
 
-	a.Text["a.json"] = `{"uid":"a","title":"A2"}`
+	data["a.json"] = `{"uid":"a","title":"A2"}`
 
 	assert.True(t, syncDashboards(t, d, a))
 
@@ -130,12 +131,13 @@ func TestDashboardsKeepsWhatIsBroken(t *testing.T) {
 
 	client := newDashboardClient()
 	d := newDashboards(t, client, nil)
-	a, b := object("a", map[string]string{"a.json": `{"uid":"a","title":"A"}`}), object("b", map[string]string{"b.json": `{"uid":"b","title":"B"}`})
+	data := map[string]string{"a.json": `{"uid":"a","title":"A"}`}
+	a, b := object("a", data), object("b", map[string]string{"b.json": `{"uid":"b","title":"B"}`})
 	require.True(t, syncDashboards(t, d, a, b))
 
 	// A broken dashboard is kept, but doesn't keep others from being deleted.
 	for _, broken := range []string{"{", `{"uid":"a"}`} {
-		a.Text["a.json"] = broken
+		data["a.json"] = broken
 		syncDashboards(t, d, a)
 		assert.Len(t, listNames(t, client, dashboards), 1)
 		assert.Contains(t, listNames(t, client, dashboards), "a")
@@ -201,7 +203,8 @@ func TestDashboardsFolderSettings(t *testing.T) {
 	})
 
 	for annotation, want := range map[string]string{"": "Base/ns", "x/y": "Base/ns/x/y", "/top": "top", "../../..": ""} {
-		sources := d.collect([]kube.Object{inFolder("a", annotation, map[string]string{"a.json": "{}"})})
+		obj := inFolder("a", annotation, nil)
+		sources := d.read(&obj, kube.Content{Text: map[string]string{"a.json": "{}"}})
 		require.Len(t, sources, 1)
 		assert.Equal(t, want, sources[0].folder)
 	}
@@ -239,7 +242,7 @@ func TestDashboardVersions(t *testing.T) {
 		`{"title":"x","elements":{},"layout":{"kind":"GridLayout"}}`:                             "dashboard.grafana.app/v2",
 		`{"apiVersion":"dashboard.grafana.app/v2beta1","kind":"Dashboard","spec":{"title":"x"}}`: "dashboard.grafana.app/v2beta1",
 	} {
-		got, err := parseDashboard(&dashboardSource{data: []byte(content)})
+		got, err := parseDashboard("test", []byte(content))
 		require.NoError(t, err)
 		assert.Equal(t, want, got.GetAPIVersion())
 	}
@@ -308,10 +311,12 @@ func TestDashboardsGzip(t *testing.T) {
 	d := newDashboards(t, client, func(p *config.Provisioner) {
 		p.Dashboards = []config.Dashboard{{Path: "a.json", URL: server.URL}}
 	})
-	obj := object("a", map[string]string{"b.json.gz.url": server.URL})
-	obj.Binary = map[string][]byte{
-		"c.json.gz": compressed, "bomb.json.gz": gzipped(t, strings.Repeat(" ", maxDecompressed+1)), "broken.json.gz": compressed[:20],
-	}
+	obj := withContent(object("a", nil), kube.Content{
+		Text: map[string]string{"b.json.gz.url": server.URL},
+		Binary: map[string][]byte{
+			"c.json.gz": compressed, "bomb.json.gz": gzipped(t, strings.Repeat(" ", maxDecompressed+1)), "broken.json.gz": compressed[:20],
+		},
+	})
 
 	require.True(t, syncDashboards(t, d, obj))
 	assert.Len(t, listNames(t, client, dashboards), 3)

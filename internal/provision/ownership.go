@@ -61,7 +61,7 @@ func (m *Manifests) selector() labels.Selector {
 }
 
 // owns decides whether an object may be deleted.
-func (m *Manifests) owns(kind schema.GroupKind, obj *unstructured.Unstructured) bool {
+func (m *Manifests) owns(kind schema.GroupKind, obj metav1.Object) bool {
 	annotations := obj.GetAnnotations()
 
 	switch ownershipOf(kind) {

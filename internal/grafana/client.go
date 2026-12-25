@@ -15,6 +15,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/metadata"
 	"k8s.io/client-go/rest"
 
 	"github.com/grafana-community/grafana-sidecar/internal/config"
@@ -55,6 +56,7 @@ type Client struct {
 	// anonymous sends no credentials.
 	anonymous *http.Client
 	dynamic   dynamic.Interface
+	metadata  metadata.Interface
 }
 
 // NewClient creates a Client.
@@ -87,12 +89,19 @@ func NewClient(cfg *config.Grafana) (*Client, error) {
 
 	// The default rate limit is meant for the Kubernetes API and would make
 	// hundreds of dashboards take minutes.
-	dyn, err := dynamic.NewForConfigAndClient(&rest.Config{Host: baseURL, QPS: -1}, httpClient)
+	restConfig := &rest.Config{Host: baseURL, QPS: -1}
+
+	dyn, err := dynamic.NewForConfigAndClient(restConfig, httpClient)
 	if err != nil {
 		return nil, fmt.Errorf("create Grafana client: %w", err)
 	}
 
-	return &Client{baseURL: baseURL, http: httpClient, anonymous: anonymous, dynamic: dyn}, nil
+	meta, err := metadata.NewForConfigAndClient(restConfig, httpClient)
+	if err != nil {
+		return nil, fmt.Errorf("create Grafana metadata client: %w", err)
+	}
+
+	return &Client{baseURL: baseURL, http: httpClient, anonymous: anonymous, dynamic: dyn, metadata: meta}, nil
 }
 
 type authTransport struct {
@@ -240,6 +249,9 @@ func isNotFound(err error) bool {
 	var statusErr *StatusError
 	return errors.As(err, &statusErr) && statusErr.Code == http.StatusNotFound
 }
+
+// Metadata returns a client that leaves out the content of objects.
+func (c *Client) Metadata() metadata.Interface { return c.metadata }
 
 // Dynamic returns a client for the objects of the Grafana API.
 func (c *Client) Dynamic() dynamic.Interface { return c.dynamic }

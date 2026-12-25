@@ -2,7 +2,7 @@
 package files
 
 import (
-	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +28,18 @@ type PathError struct{ Errs []error }
 
 func (e *PathError) Error() string   { return errors.Join(e.Errs...).Error() }
 func (e *PathError) Unwrap() []error { return e.Errs }
+
+// File is the desired content of a file. It is only read if the file on disk is
+// different.
+type File struct {
+	Sum  [sha256.Size]byte
+	Read func() ([]byte, error)
+}
+
+// Data returns a File for content that is in memory.
+func Data(data []byte) File {
+	return File{Sum: sha256.Sum256(data), Read: func() ([]byte, error) { return data, nil }}
+}
 
 // Target owns the files of one provisioner. Files it did not create are only
 // touched if a desired file has the same path.
@@ -134,7 +146,7 @@ func (t *Target) split(path string) (folder, rel string, ok bool) {
 // Apply writes the desired files and removes those of an earlier Apply that
 // are neither desired nor in keep. A *PathError means that only some files
 // failed; any other error means that nothing could be done.
-func (t *Target) Apply(desired map[string][]byte, keep map[string]bool) error {
+func (t *Target) Apply(desired map[string]File, keep map[string]bool) error {
 	roots := map[string]*os.Root{}
 
 	defer func() {
@@ -175,7 +187,7 @@ func (t *Target) Apply(desired map[string][]byte, keep map[string]bool) error {
 		if err == nil {
 			// Comparing with the disk also repairs files changed by others.
 			var current []byte
-			if current, err = root.ReadFile(rel); err == nil && bytes.Equal(current, desired[path]) {
+			if current, err = root.ReadFile(rel); err == nil && sha256.Sum256(current) == desired[path].Sum {
 				continue
 			}
 		}
@@ -214,9 +226,9 @@ func (t *Target) Apply(desired map[string][]byte, keep map[string]bool) error {
 	)
 
 	for _, path := range write {
-		root, rel, err := open(path)
+		data, err := desired[path].Read()
 		if err == nil {
-			err = t.write(root, rel, desired[path])
+			err = t.writeTo(open, path, data)
 		}
 
 		if err != nil {
@@ -264,6 +276,15 @@ func (t *Target) Apply(desired map[string][]byte, keep map[string]bool) error {
 	}
 
 	return nil
+}
+
+func (t *Target) writeTo(open func(string) (*os.Root, string, error), path string, data []byte) error {
+	root, rel, err := open(path)
+	if err != nil {
+		return err
+	}
+
+	return t.write(root, rel, data)
 }
 
 // write replaces the file atomically, because Grafana may read it at any time.

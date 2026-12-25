@@ -16,18 +16,21 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
-	corev1informers "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/metadata/metadatainformer"
 	"k8s.io/client-go/tools/cache"
 
 	"github.com/grafana-community/grafana-sidecar/internal/config"
 )
 
-const pageSize = 50
+const pageSize = 500
 
-// Object is a ConfigMap or Secret. Its content is shared with the cache and
-// must not be modified.
+// ErrGone means that an object was deleted in the meantime.
+var ErrGone = errors.New("the resource was deleted")
+
+// Object is a ConfigMap or Secret without its content.
 type Object struct {
 	Kind            config.Resource
 	Namespace       string
@@ -35,12 +38,49 @@ type Object struct {
 	ResourceVersion string
 	Created         time.Time
 	Annotations     map[string]string
-	Text            map[string]string
-	Binary          map[string][]byte
+	// Load reads the content, which can be newer than ResourceVersion. There is
+	// another change then. It returns ErrGone if the object doesn't exist.
+	Load func(ctx context.Context) (Content, error)
+}
+
+// Content is the data of a ConfigMap or Secret.
+type Content struct {
+	Text   map[string]string
+	Binary map[string][]byte
 }
 
 func (o *Object) String() string {
 	return fmt.Sprintf("%s/%s/%s", o.Namespace, o.Kind, o.Name)
+}
+
+// Keys returns all keys in alphabetical order.
+func (c Content) Keys() []string {
+	return slices.Sorted(func(yield func(string) bool) {
+		for key := range c.Text {
+			if !yield(key) {
+				return
+			}
+		}
+
+		for key := range c.Binary {
+			if !yield(key) {
+				return
+			}
+		}
+	})
+}
+
+// Bytes returns the value of a key, or ErrGone if it doesn't exist.
+func (c Content) Bytes(key string) ([]byte, error) {
+	if text, ok := c.Text[key]; ok {
+		return []byte(text), nil
+	}
+
+	if data, ok := c.Binary[key]; ok {
+		return data, nil
+	}
+
+	return nil, ErrGone
 }
 
 // Compare orders objects by age. It decides which object wins a conflict, so
@@ -69,7 +109,7 @@ type Sources struct {
 // NewSources creates the sources of a provisioner. onChange is called after
 // every change and must not block, onError after every failed request.
 func NewSources(
-	client kubernetes.Interface, p *config.Provisioner, logger *slog.Logger, onChange, onError func(),
+	client *Client, p *config.Provisioner, logger *slog.Logger, onChange, onError func(),
 ) (*Sources, error) {
 	names := make([]config.Name, 0, len(p.Names))
 
@@ -152,6 +192,14 @@ func targets(ns string, kind config.Resource, selector string, names []config.Na
 	return result
 }
 
+func (t target) resource() schema.GroupVersionResource {
+	if t.kind == config.ResourceSecret {
+		return corev1.SchemeGroupVersion.WithResource("secrets")
+	}
+
+	return corev1.SchemeGroupVersion.WithResource("configmaps")
+}
+
 func (t target) apply(opts *metav1.ListOptions) {
 	if t.name != "" {
 		opts.FieldSelector = fields.OneTermEqualSelector(metav1.ObjectNameField, t.name).String()
@@ -196,20 +244,18 @@ func (s *Sources) Objects() []Object {
 }
 
 type watchSource struct {
+	client   *Client
+	target   target
 	informer cache.SharedIndexInformer
 	// registration has synced once onChange was called for the initial objects.
 	registration cache.ResourceEventHandlerRegistration
 }
 
 func newWatchSource(
-	client kubernetes.Interface, t target, logger *slog.Logger, onChange, onError func(),
+	client *Client, t target, logger *slog.Logger, onChange, onError func(),
 ) (*watchSource, error) {
-	var informer cache.SharedIndexInformer
-	if t.kind == config.ResourceSecret {
-		informer = corev1informers.NewFilteredSecretInformer(client, t.namespace, 0, nil, t.apply)
-	} else {
-		informer = corev1informers.NewFilteredConfigMapInformer(client, t.namespace, 0, nil, t.apply)
-	}
+	informer := metadatainformer.NewFilteredMetadataInformer(
+		client.Metadata, t.resource(), t.namespace, 0, nil, t.apply).Informer()
 
 	// These are not needed and can be larger than the object.
 	err := informer.SetTransform(func(obj any) (any, error) {
@@ -252,7 +298,7 @@ func newWatchSource(
 		return nil, fmt.Errorf("configure informer: %w", err)
 	}
 
-	return &watchSource{informer: informer, registration: registration}, nil
+	return &watchSource{client: client, target: t, informer: informer, registration: registration}, nil
 }
 
 func resourceVersion(obj any) string {
@@ -271,45 +317,60 @@ func (s *watchSource) objects() []Object {
 	result := make([]Object, 0, len(items))
 
 	for _, item := range items {
-		switch o := item.(type) {
-		case *corev1.ConfigMap:
-			result = append(result, fromConfigMap(o))
-		case *corev1.Secret:
-			result = append(result, fromSecret(o))
+		if o, ok := item.(*metav1.PartialObjectMetadata); ok {
+			result = append(result, newObject(s.client, s.target.kind, o))
 		}
 	}
 
 	return result
 }
 
-func fromConfigMap(o *corev1.ConfigMap) Object {
-	obj := newObject(config.ResourceConfigMap, o)
-	obj.Text, obj.Binary = o.Data, o.BinaryData
+func newObject(client *Client, kind config.Resource, o *metav1.PartialObjectMetadata) Object {
+	namespace, name := o.Namespace, o.Name
 
-	return obj
-}
-
-func fromSecret(o *corev1.Secret) Object {
-	obj := newObject(config.ResourceSecret, o)
-	obj.Binary = o.Data
-
-	return obj
-}
-
-func newObject(kind config.Resource, o metav1.Object) Object {
 	return Object{
 		Kind:            kind,
-		Namespace:       o.GetNamespace(),
-		Name:            o.GetName(),
-		ResourceVersion: o.GetResourceVersion(),
-		Created:         o.GetCreationTimestamp().Time,
-		Annotations:     o.GetAnnotations(),
+		Namespace:       namespace,
+		Name:            name,
+		ResourceVersion: o.ResourceVersion,
+		Created:         o.CreationTimestamp.Time,
+		Annotations:     o.Annotations,
+		Load: func(ctx context.Context) (Content, error) {
+			content, err := load(ctx, client.Content, kind, namespace, name)
+
+			switch {
+			case apierrors.IsNotFound(err):
+				return Content{}, ErrGone
+			case err != nil:
+				return Content{}, fmt.Errorf("read %s/%s/%s: %w", namespace, kind, name, err)
+			default:
+				return content, nil
+			}
+		},
 	}
+}
+
+func load(ctx context.Context, client kubernetes.Interface, kind config.Resource, namespace, name string) (Content, error) {
+	if kind == config.ResourceSecret {
+		secret, err := client.CoreV1().Secrets(namespace).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return Content{}, err
+		}
+
+		return Content{Binary: secret.Data}, nil
+	}
+
+	cm, err := client.CoreV1().ConfigMaps(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return Content{}, err
+	}
+
+	return Content{Text: cm.Data, Binary: cm.BinaryData}, nil
 }
 
 // pollSource lists periodically, for clusters where watches are not possible.
 type pollSource struct {
-	client   kubernetes.Interface
+	client   *Client
 	target   target
 	interval time.Duration
 	logger   *slog.Logger
@@ -385,58 +446,26 @@ func (s *pollSource) list(ctx context.Context) ([]Object, error) {
 	s.target.apply(&opts)
 
 	for {
-		var next string
-
-		if s.target.kind == config.ResourceSecret {
-			list, err := s.client.CoreV1().Secrets(s.target.namespace).List(ctx, opts)
-			if err != nil {
-				return nil, err
-			}
-
-			for i := range list.Items {
-				result = append(result, fromSecret(&list.Items[i]))
-			}
-
-			next = list.Continue
-		} else {
-			list, err := s.client.CoreV1().ConfigMaps(s.target.namespace).List(ctx, opts)
-			if err != nil {
-				return nil, err
-			}
-
-			for i := range list.Items {
-				result = append(result, fromConfigMap(&list.Items[i]))
-			}
-
-			next = list.Continue
+		list, err := s.client.Metadata.Resource(s.target.resource()).Namespace(s.target.namespace).List(ctx, opts)
+		if err != nil {
+			return nil, err
 		}
 
-		if next == "" {
+		for i := range list.Items {
+			result = append(result, newObject(s.client, s.target.kind, &list.Items[i]))
+		}
+
+		if list.Continue == "" {
 			return result, nil
 		}
 
-		opts.Continue = next
+		opts.Continue = list.Continue
 	}
 }
 
 func (s *pollSource) get(ctx context.Context) ([]Object, error) {
-	var (
-		obj Object
-		err error
-	)
-
-	if s.target.kind == config.ResourceSecret {
-		var secret *corev1.Secret
-		if secret, err = s.client.CoreV1().Secrets(s.target.namespace).Get(ctx, s.target.name, metav1.GetOptions{}); err == nil {
-			obj = fromSecret(secret)
-		}
-	} else {
-		var cm *corev1.ConfigMap
-		if cm, err = s.client.CoreV1().ConfigMaps(s.target.namespace).Get(ctx, s.target.name, metav1.GetOptions{}); err == nil {
-			obj = fromConfigMap(cm)
-		}
-	}
-
+	o, err := s.client.Metadata.Resource(s.target.resource()).Namespace(s.target.namespace).
+		Get(ctx, s.target.name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil, nil
 	}
@@ -445,7 +474,7 @@ func (s *pollSource) get(ctx context.Context) ([]Object, error) {
 		return nil, err
 	}
 
-	return []Object{obj}, nil
+	return []Object{newObject(s.client, s.target.kind, o)}, nil
 }
 
 func (s *pollSource) hasSynced() bool {
