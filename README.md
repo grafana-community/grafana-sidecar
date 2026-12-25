@@ -134,7 +134,42 @@ stringData:
       token: {create: <token>}
 ```
 
-`repositories` handles Git Sync repositories. `manifests` handles the kinds you list, and has the default label selector
+To authenticate as a GitHub App, add a `Connection` and reference it in the repository. Both can be in the same Secret.
+The private key is the base64-encoded content of the PEM file on a single line:
+
+```yaml
+apiVersion: provisioning.grafana.app/v0alpha1
+kind: Connection
+metadata:
+  name: github-app
+spec:
+  title: GitHub App
+  type: github
+  url: https://github.com
+  github: {appID: "123456", installationID: "7890123"}
+  webhook: {disabled: true}
+secure:
+  privateKey: {create: <base64-encoded PEM>}
+---
+apiVersion: provisioning.grafana.app/v0alpha1
+kind: Repository
+metadata:
+  name: my-repository
+spec:
+  title: My repository
+  type: github
+  connection: {name: github-app}
+  github: {url: https://github.com/example/dashboards, branch: main}
+  webhook: {disabled: true}
+  sync: {enabled: true, target: folder, intervalSeconds: 60}
+  workflows: []
+```
+
+- Connections are applied before repositories. A repository is skipped while its connection can't be applied.
+- A connection without manifest is only deleted when no repository uses it, including repositories created in the UI.
+- If no manifest defines or references a connection, the credentials don't need the permission to list them.
+
+`repositories` handles the `Repository` and `Connection` objects of Git Sync. `manifests` handles the kinds you list, and has the default label selector
 `grafana_manifest`:
 
 ```yaml
@@ -152,7 +187,7 @@ provisioners:
 | `resyncInterval` | `10m`   | How often to look for objects that are missing in Grafana.                          |
 
 - Objects that were not created by the provisioner are never deleted. An object with the name of a manifest is taken over.
-- Nothing is deleted while any manifest is invalid.
+- Nothing is deleted while any manifest is invalid or could not be applied.
 - Changes made in the Grafana UI are kept until the manifest changes.
 - `secure` values are only sent after they changed. A checksum of them is stored in an annotation of the object.
 

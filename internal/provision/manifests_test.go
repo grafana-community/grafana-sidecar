@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -21,9 +22,14 @@ import (
 	"github.com/grafana-community/grafana-sidecar/internal/kube"
 )
 
-var repositories = schema.GroupVersionResource{
-	Group: "provisioning.grafana.app", Version: "v0alpha1", Resource: "repositories",
-}
+var (
+	repositories = schema.GroupVersionResource{
+		Group: "provisioning.grafana.app", Version: "v0alpha1", Resource: "repositories",
+	}
+	connections = schema.GroupVersionResource{
+		Group: "provisioning.grafana.app", Version: "v0alpha1", Resource: "connections",
+	}
+)
 
 type fakeAPI struct{ client *fake.FakeDynamicClient }
 
@@ -31,11 +37,7 @@ func (f *fakeAPI) PreferredVersion(context.Context, string) (string, error) { re
 func (f *fakeAPI) Dynamic() dynamic.Interface                               { return f.client }
 
 func (f *fakeAPI) ResourceName(_ context.Context, _, _, kind string) (string, error) {
-	if kind == "Repository" {
-		return "repositories", nil
-	}
-
-	return "", nil
+	return map[string]string{"Repository": "repositories", "Connection": "connections"}[kind], nil
 }
 
 func newManifests(t *testing.T, existing ...runtime.Object) (*Manifests, *fake.FakeDynamicClient) {
@@ -45,7 +47,9 @@ func newManifests(t *testing.T, existing ...runtime.Object) (*Manifests, *fake.F
 	require.NoError(t, err)
 
 	client := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
-		map[schema.GroupVersionResource]string{repositories: "RepositoryList"}, existing...)
+		map[schema.GroupVersionResource]string{
+			repositories: "RepositoryList", connections: "ConnectionList",
+		}, existing...)
 
 	return NewManifests(&cfg.Provisioners[0], "org-2", &fakeAPI{client}, slog.New(slog.DiscardHandler)), client
 }
@@ -187,4 +191,123 @@ func TestManifestsInvalidManifestPreventsDeletion(t *testing.T) {
 			get(t, client, "a")
 		})
 	}
+}
+
+const connection = `apiVersion: provisioning.grafana.app/v0alpha1
+kind: Connection
+metadata: {name: app}
+spec: {type: github}
+secure: {privateKey: {create: x}}
+`
+
+func repositoryWithConnection(name string) string {
+	return `apiVersion: provisioning.grafana.app/v0alpha1
+kind: Repository
+metadata: {name: ` + name + `}
+spec: {title: x, connection: {name: app}}
+`
+}
+
+// changes returns the writes in the order they were made.
+func changes(client *fake.FakeDynamicClient) []string {
+	var result []string
+
+	for _, action := range client.Actions() {
+		if verb := action.GetVerb(); verb != "get" && verb != "list" {
+			result = append(result, verb+" "+action.GetResource().Resource)
+		}
+	}
+
+	client.ClearActions()
+
+	return result
+}
+
+func TestConnectionsAreAppliedFirstAndDeletedLast(t *testing.T) {
+	t.Parallel()
+
+	m, client := newManifests(t)
+
+	// The repository comes first in the manifests.
+	_, err := syncManifests(t, m, repositoryWithConnection("a"), connection)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"create connections", "create repositories"}, changes(client))
+
+	_, err = syncManifests(t, m)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"delete repositories", "delete connections"}, changes(client))
+}
+
+func TestConnectionInUseIsKept(t *testing.T) {
+	t.Parallel()
+
+	foreign := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "provisioning.grafana.app/v0alpha1", "kind": "Repository",
+		"metadata": map[string]any{"name": "ui", "namespace": "org-2"},
+		"spec":     map[string]any{"connection": map[string]any{"name": "app"}},
+	}}
+	m, client := newManifests(t, foreign)
+
+	_, err := syncManifests(t, m, connection)
+	require.NoError(t, err)
+	changes(client)
+
+	_, err = syncManifests(t, m)
+	require.NoError(t, err)
+	assert.Empty(t, changes(client))
+
+	// Grafana still needs the connection while it deletes the repository.
+	terminating := foreign.DeepCopy()
+	terminating.SetDeletionTimestamp(&metav1.Time{Time: time.Unix(1e9, 0)})
+
+	_, err = client.Resource(repositories).Namespace("org-2").Update(t.Context(), terminating, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	changes(client)
+
+	_, err = syncManifests(t, m)
+	require.ErrorContains(t, err, "waiting for the deletion of repository ui")
+	assert.Empty(t, changes(client))
+
+	require.NoError(t, client.Resource(repositories).Namespace("org-2").Delete(t.Context(), "ui", metav1.DeleteOptions{}))
+	changes(client)
+
+	_, err = syncManifests(t, m)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"delete connections"}, changes(client))
+}
+
+func TestFailedConnection(t *testing.T) {
+	t.Parallel()
+
+	m, client := newManifests(t)
+
+	_, err := syncManifests(t, m, repository("old", "x", "x"))
+	require.NoError(t, err)
+	changes(client)
+
+	client.PrependReactor("create", "connections", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewBadRequest("invalid key")
+	})
+
+	_, err = syncManifests(t, m, connection, repositoryWithConnection("a"), repository("b", "x", "x"))
+	require.ErrorContains(t, err, "invalid key")
+	assert.Equal(t, []string{"create connections", "create repositories"}, changes(client),
+		"only the independent repository is created and nothing is deleted")
+	get(t, client, "b")
+	get(t, client, "old")
+}
+
+func TestForbiddenConnections(t *testing.T) {
+	t.Parallel()
+
+	m, client := newManifests(t)
+	client.PrependReactor("list", "connections", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(connections.GroupResource(), "", nil)
+	})
+
+	_, err := syncManifests(t, m, repository("a", "x", "x"))
+	require.NoError(t, err, "not needed without connections")
+
+	_, err = syncManifests(t, m, connection)
+	require.ErrorContains(t, err, "forbidden")
 }

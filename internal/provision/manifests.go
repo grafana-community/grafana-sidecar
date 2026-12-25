@@ -41,7 +41,12 @@ const (
 	// grafanaPrefix marks labels and annotations that Grafana sets itself.
 	grafanaPrefix = "grafana.app/"
 
-	pruneListLimit = 500
+	listLimit = 500
+)
+
+var (
+	connectionKind = schema.GroupKind{Group: config.GitSyncGroup, Kind: config.KindConnection}
+	repositoryKind = schema.GroupKind{Group: config.GitSyncGroup, Kind: config.KindRepository}
 )
 
 // API is what Manifests needs from Grafana.
@@ -153,39 +158,18 @@ func (m *Manifests) addManifest(manifest *unstructured.Unstructured) error {
 }
 
 // Publish applies all manifests in the configured order and then deletes
-// objects without a manifest in the reverse order. It returns whether anything changed.
+// objects without a manifest in the reverse order. It returns whether anything
+// changed.
 func (m *Manifests) Publish(ctx context.Context) (bool, error) {
-	var (
-		errs    []error
-		changed bool
-	)
-
-	plurals := map[schema.GroupVersionKind]string{}
-
-	for _, r := range m.cfg.Resources {
-		byName := m.manifests[schema.GroupKind{Group: r.Group, Kind: r.Kind}]
-
-		for _, name := range slices.Sorted(maps.Keys(byName)) {
-			applied, err := m.apply(ctx, byName[name], plurals)
-			changed = changed || applied
-
-			if isFatal(err) {
-				return changed, err
-			}
-
-			if err != nil {
-				errs = append(errs, fmt.Errorf("apply %s %q: %w", r.Kind, name, err))
-			}
-		}
-	}
-
-	if !*m.cfg.Prune {
-		return changed, errors.Join(errs...)
+	changed, err := m.applyAll(ctx)
+	if err != nil || !*m.cfg.Prune {
+		// After an error, an object without manifest might still be needed.
+		return changed, err
 	}
 
 	if !m.complete {
 		m.logger.Warn("Not deleting any objects, because some manifests are invalid")
-		return changed, errors.Join(errs...)
+		return changed, nil
 	}
 
 	for _, r := range slices.Backward(m.cfg.Resources) {
@@ -193,11 +177,50 @@ func (m *Manifests) Publish(ctx context.Context) (bool, error) {
 		changed = changed || pruned
 
 		if err != nil {
+			// Kinds that come earlier may be in use by the remaining objects.
+			return changed, fmt.Errorf("delete old %s objects: %w", r.Kind, err)
+		}
+	}
+
+	return changed, nil
+}
+
+func (m *Manifests) applyAll(ctx context.Context) (bool, error) {
+	var (
+		errs    []error
+		changed bool
+	)
+
+	plurals := map[schema.GroupVersionKind]string{}
+	failedConnections := map[string]bool{}
+
+	for _, r := range m.cfg.Resources {
+		kind := schema.GroupKind{Group: r.Group, Kind: r.Kind}
+
+		for _, name := range slices.Sorted(maps.Keys(m.manifests[kind])) {
+			manifest := m.manifests[kind][name]
+
+			if kind == repositoryKind && failedConnections[connectionOf(manifest)] {
+				m.logger.Warn("Skipping repository, because its connection could not be applied",
+					"name", name, "connection", connectionOf(manifest))
+
+				continue
+			}
+
+			applied, err := m.apply(ctx, manifest, plurals)
+			changed = changed || applied
+
 			if isFatal(err) {
 				return changed, err
 			}
 
-			errs = append(errs, fmt.Errorf("delete old %s objects: %w", r.Kind, err))
+			if err != nil {
+				if kind == connectionKind {
+					failedConnections[name] = true
+				}
+
+				errs = append(errs, fmt.Errorf("apply %s %q: %w", r.Kind, name, err))
+			}
 		}
 	}
 
@@ -346,54 +369,86 @@ func checksum(v any) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-func (m *Manifests) prune(ctx context.Context, r config.GroupKind) (bool, error) {
-	version, err := m.grafana.PreferredVersion(ctx, r.Group)
+// client returns a client for the preferred version of a kind, or nil if
+// Grafana doesn't serve it.
+func (m *Manifests) client(ctx context.Context, kind schema.GroupKind) (dynamic.ResourceInterface, error) {
+	version, err := m.grafana.PreferredVersion(ctx, kind.Group)
 	if err != nil || version == "" {
-		return false, err
+		return nil, err
 	}
 
-	plural, err := m.grafana.ResourceName(ctx, r.Group, version, r.Kind)
+	plural, err := m.grafana.ResourceName(ctx, kind.Group, version, kind.Kind)
 	if err != nil || plural == "" {
-		return false, err
+		return nil, err
 	}
 
-	client := m.grafana.Dynamic().
-		Resource(schema.GroupVersionResource{Group: r.Group, Version: version, Resource: plural}).
-		Namespace(m.namespace)
-	owned := labels.SelectorFromSet(labels.Set{managedByLabel: managedByValue, provisionerLabel: m.cfg.Name})
-	opts := metav1.ListOptions{LabelSelector: owned.String(), Limit: pruneListLimit}
-	manifests := m.manifests[schema.GroupKind{Group: r.Group, Kind: r.Kind}]
+	return m.grafana.Dynamic().Resource(kind.WithVersion(version).GroupVersion().WithResource(plural)).
+		Namespace(m.namespace), nil
+}
 
-	var stale []unstructured.Unstructured
+func listAll(ctx context.Context, client dynamic.ResourceInterface, selector string) ([]unstructured.Unstructured, error) {
+	var items []unstructured.Unstructured
+
+	opts := metav1.ListOptions{LabelSelector: selector, Limit: listLimit}
 
 	for {
 		list, err := client.List(ctx, opts)
 		if err != nil {
-			return false, err
+			return nil, err
 		}
 
-		for i := range list.Items {
-			item := &list.Items[i]
-			// Don't rely on the server for the decision to delete something.
-			if owned.Matches(labels.Set(item.GetLabels())) && manifests[item.GetName()] == nil &&
-				item.GetDeletionTimestamp() == nil {
-				stale = append(stale, *item)
-			}
-		}
+		items = append(items, list.Items...)
 
 		opts.Continue = list.GetContinue()
 		if opts.Continue == "" {
-			break
+			return items, nil
+		}
+	}
+}
+
+func (m *Manifests) prune(ctx context.Context, r config.GroupKind) (bool, error) {
+	kind := schema.GroupKind{Group: r.Group, Kind: r.Kind}
+
+	client, err := m.client(ctx, kind)
+	if err != nil || client == nil {
+		return false, err
+	}
+
+	owned := labels.SelectorFromSet(labels.Set{managedByLabel: managedByValue, provisionerLabel: m.cfg.Name})
+
+	items, err := listAll(ctx, client, owned.String())
+	if kind == connectionKind && apierrors.IsForbidden(err) && !m.usesConnections() {
+		// Repositories that use an access token work without this permission.
+		m.logger.Warn("Not looking for old connections, because Grafana denied listing them", "error", err)
+		return false, nil
+	}
+
+	if err != nil {
+		return false, err
+	}
+
+	var stale []string
+
+	for i := range items {
+		item := &items[i]
+		// Don't rely on the server for the decision to delete something.
+		if owned.Matches(labels.Set(item.GetLabels())) && m.manifests[kind][item.GetName()] == nil &&
+			item.GetDeletionTimestamp() == nil {
+			stale = append(stale, item.GetName())
 		}
 	}
 
-	var (
-		errs    []error
-		changed bool
-	)
+	var errs []error
 
-	for i := range stale {
-		name := stale[i].GetName()
+	if kind == connectionKind && len(stale) > 0 {
+		if stale, err = m.unusedConnections(ctx, stale); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	changed := false
+
+	for _, name := range stale {
 		if err := client.Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 			errs = append(errs, fmt.Errorf("%s: %w", name, err))
 			continue
@@ -405,6 +460,74 @@ func (m *Manifests) prune(ctx context.Context, r config.GroupKind) (bool, error)
 	}
 
 	return changed, errors.Join(errs...)
+}
+
+func connectionOf(repository *unstructured.Unstructured) string {
+	name, _, _ := unstructured.NestedString(repository.Object, "spec", "connection", "name") //nolint:errcheck // Grafana validates it.
+	return name
+}
+
+func (m *Manifests) usesConnections() bool {
+	if len(m.manifests[connectionKind]) > 0 {
+		return true
+	}
+
+	for _, repository := range m.manifests[repositoryKind] {
+		if connectionOf(repository) != "" {
+			return true
+		}
+	}
+
+	return false
+}
+
+// unusedConnections returns the connections that no repository uses, including
+// repositories created by others. Grafana still needs the connection while it
+// deletes a repository. An error is returned for these connections, so that
+// they are tried again.
+func (m *Manifests) unusedConnections(ctx context.Context, names []string) ([]string, error) {
+	client, err := m.client(ctx, repositoryKind)
+	if err != nil {
+		return nil, err
+	}
+
+	var repositories []unstructured.Unstructured
+
+	if client != nil {
+		if repositories, err = listAll(ctx, client, ""); err != nil {
+			return nil, fmt.Errorf("find repositories that use a connection: %w", err)
+		}
+	}
+
+	active, terminating := map[string]string{}, map[string]string{}
+
+	for i := range repositories {
+		users := active
+		if repositories[i].GetDeletionTimestamp() != nil {
+			users = terminating
+		}
+
+		users[connectionOf(&repositories[i])] = repositories[i].GetName()
+	}
+
+	var (
+		unused []string
+		errs   []error
+	)
+
+	for _, name := range names {
+		switch {
+		case active[name] != "":
+			m.logger.Info("Keeping connection without manifest, because a repository uses it",
+				"name", name, "repository", active[name])
+		case terminating[name] != "":
+			errs = append(errs, fmt.Errorf("%s: waiting for the deletion of repository %s", name, terminating[name]))
+		default:
+			unused = append(unused, name)
+		}
+	}
+
+	return unused, errors.Join(errs...)
 }
 
 // Resync returns how often Stage and Publish should run without a change.

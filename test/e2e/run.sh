@@ -53,6 +53,8 @@ chmod 0755 "$work"
 chmod 0644 "$work/kubeconfig"
 
 kubectl apply -f - <"$here/resources.yaml" >/dev/null
+key=$(openssl genrsa -traditional 2048 2>/dev/null | base64 | tr -d '\n')
+sed "s|PRIVATE_KEY|$key|" "$here/git-sync.yaml" | kubectl apply -f - >/dev/null
 
 docker volume create "$id-provisioning" >/dev/null
 docker volume create "$id-dashboards" >/dev/null
@@ -72,10 +74,13 @@ docker run -d --name "$id-grafana" --network "container:$id-sidecar" -e GF_SECUR
   -v "$id-provisioning:/etc/grafana/provisioning" -v "$id-dashboards:/tmp/dashboards" "$GRAFANA_IMAGE" >/dev/null
 
 folder=/apis/folder.grafana.app/v1/namespaces/default/folders/e2e
+gitsync=/apis/provisioning.grafana.app/v0alpha1/namespaces/default
 eventually "datasource" api /api/datasources/uid/e2e
 eventually "contact point" sh -c "docker exec $id-grafana curl -sf -u admin:secret http://localhost:3000/api/v1/provisioning/contact-points | grep e2e"
 eventually "dashboard" api /api/dashboards/uid/one
 eventually "folder from a manifest" api "$folder"
+eventually "Git Sync connection" api "$gitsync/connections/e2e"
+eventually "Git Sync repository" api "$gitsync/repositories/e2e"
 eventually "one initial reload" published dashboards 1
 
 {
@@ -96,3 +101,7 @@ eventually "one reload for the burst" published dashboards 2
 kubectl delete configmap one manifests >/dev/null
 eventually "dashboard is deleted" absent /api/dashboards/uid/one
 eventually "folder is deleted" absent "$folder"
+
+kubectl delete secret git-sync >/dev/null
+eventually "Git Sync repository is deleted" absent "$gitsync/repositories/e2e"
+eventually "Git Sync connection is deleted" absent "$gitsync/connections/e2e"

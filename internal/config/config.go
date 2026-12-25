@@ -40,6 +40,13 @@ const (
 	TypeRepositories Type = "repositories"
 )
 
+// Kinds of Grafana's Git Sync.
+const (
+	GitSyncGroup   = "provisioning.grafana.app"
+	KindConnection = "Connection"
+	KindRepository = "Repository"
+)
+
 // typeOrder is the order in which provisioners are handled. It follows Grafana,
 // which provisions data sources first and dashboards last at startup.
 var typeOrder = []Type{
@@ -299,7 +306,11 @@ func (p *Provisioner) setDefaults(podNamespace string) {
 		setDefault(&p.Resource, ResourceSecret)
 
 		if len(p.Resources) == 0 {
-			p.Resources = []GroupKind{{Group: "provisioning.grafana.app", Kind: "Repository"}}
+			// Repositories can reference connections.
+			p.Resources = []GroupKind{
+				{Group: GitSyncGroup, Kind: KindConnection},
+				{Group: GitSyncGroup, Kind: KindRepository},
+			}
 		}
 	}
 

@@ -38,7 +38,10 @@ provisioners:
 	assert.Equal(t, os.FileMode(0o440), mode)
 
 	assert.Equal(t, ResourceSecret, repo.Resource)
-	assert.Equal(t, []GroupKind{{Group: "provisioning.grafana.app", Kind: "Repository"}}, repo.Resources)
+	assert.Equal(t, []GroupKind{
+		{Group: "provisioning.grafana.app", Kind: "Connection"},
+		{Group: "provisioning.grafana.app", Kind: "Repository"},
+	}, repo.Resources)
 	assert.False(t, repo.WritesFiles())
 
 	assert.Equal(t, "http://localhost:3000", cfg.Grafana.URL)

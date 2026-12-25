@@ -10,3 +10,5 @@ provisioners:
     resources:
       - group: folder.grafana.app
         kind: Folder
+  - type: repositories
+    namespaces: [ALL]
