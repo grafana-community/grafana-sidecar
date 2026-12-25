@@ -310,12 +310,11 @@ func (m *Manifests) apply(
 		logger.Warn("Taking over an object that was not created by this provisioner")
 	}
 
-	updated, err := client.Update(ctx, desired, metav1.UpdateOptions{FieldValidation: m.fieldValidation})
-	if err != nil {
+	if _, err := client.Update(ctx, desired, metav1.UpdateOptions{FieldValidation: m.fieldValidation}); err != nil {
 		return false, err
 	}
 
-	m.remember(desired, updated)
+	m.remember(ctx, client, desired)
 
 	logger.Info("Updated object")
 
@@ -330,12 +329,11 @@ func (m *Manifests) create(
 		return err
 	}
 
-	created, err := client.Create(ctx, desired, metav1.CreateOptions{FieldValidation: m.fieldValidation})
-	if err != nil {
+	if _, err := client.Create(ctx, desired, metav1.CreateOptions{FieldValidation: m.fieldValidation}); err != nil {
 		return err
 	}
 
-	m.remember(desired, created)
+	m.remember(ctx, client, desired)
 	logger.Info("Created object")
 
 	kind := manifest.GroupVersionKind().GroupKind()

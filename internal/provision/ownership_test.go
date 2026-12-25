@@ -44,8 +44,11 @@ func newAlerting(t *testing.T, client *fake.FakeDynamicClient) *Manifests {
 }
 
 // newAlertingClient behaves like Grafana, which drops our labels and
-// annotations and changes the resource version with every update.
-func newAlertingClient(existing ...runtime.Object) *fake.FakeDynamicClient {
+// annotations, and changes the resource version and the UIDs of integrations with
+// every update.
+func newAlertingClient(t *testing.T, existing ...runtime.Object) *fake.FakeDynamicClient {
+	t.Helper()
+
 	client := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
 		map[schema.GroupVersionResource]string{receivers: "ReceiverList", alertRules: "AlertRuleList"}, existing...)
 	version := 0
@@ -62,6 +65,11 @@ func newAlertingClient(existing ...runtime.Object) *fake.FakeDynamicClient {
 				obj.SetAnnotations(annotations)
 				obj.SetLabels(nil)
 				obj.SetResourceVersion(strconv.Itoa(version))
+
+				if obj.GetKind() == "Receiver" {
+					integration := map[string]any{"type": "webhook", "uid": "random-" + strconv.Itoa(version)}
+					require.NoError(t, unstructured.SetNestedSlice(obj.Object, []any{integration}, "spec", "integrations"))
+				}
 			}
 		}
 
@@ -90,7 +98,7 @@ spec: {title: rule}
 func TestAlertingObjects(t *testing.T) {
 	t.Parallel()
 
-	client := newAlertingClient(
+	client := newAlertingClient(t,
 		alertingObject(receivers, "Receiver", "alerting-ui", nil),
 		alertingObject(receivers, "Receiver", "terraform", map[string]string{provenanceAnnotation: provenanceAPI}),
 		alertingObject(alertRules, "AlertRule", "foreign", map[string]string{
@@ -112,6 +120,7 @@ func TestAlertingObjects(t *testing.T) {
 	rules := client.Resource(alertRules).Namespace("org-2")
 	rule, err := rules.Get(t.Context(), "rule", metav1.GetOptions{})
 	require.NoError(t, err)
+	require.NoError(t, unstructured.SetNestedField(rule.Object, "changed", "spec", "title"))
 	_, err = rules.Update(t.Context(), rule, metav1.UpdateOptions{})
 	require.NoError(t, err)
 	changes(client)
@@ -119,6 +128,19 @@ func TestAlertingObjects(t *testing.T) {
 	_, err = syncManifests(t, m, alerting)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"update alertrules"}, changes(client))
+
+	// A second replica updates everything once, and then both are content.
+	replica := newAlerting(t, client)
+
+	_, err = syncManifests(t, replica, alerting)
+	require.NoError(t, err)
+	assert.Len(t, changes(client), 3)
+
+	for _, r := range []*Manifests{m, replica} {
+		_, err = syncManifests(t, r, alerting)
+		require.NoError(t, err)
+		assert.Empty(t, changes(client))
+	}
 
 	// Deleting also works after a restart, but only for what is known to be ours.
 	m = newAlerting(t, client)
