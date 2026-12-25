@@ -240,7 +240,8 @@ func (s *Sources) Objects() []Object {
 
 	slices.SortFunc(result, Compare)
 
-	return result
+	// Names with and without a namespace can select the same object.
+	return slices.CompactFunc(result, func(a, b Object) bool { return a.String() == b.String() })
 }
 
 type watchSource struct {
