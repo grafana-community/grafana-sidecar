@@ -1,3 +1,6 @@
+grafana:
+  tokenFile: /kube/token
+  tokenHeader: X-JWT-Assertion
 provisioners:
   - type: datasources
     namespaces: [ALL]

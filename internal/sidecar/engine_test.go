@@ -239,6 +239,23 @@ func TestRejectedCredentialsDoNotLockTheUser(t *testing.T) {
 	})
 }
 
+func TestRejectedTokenIsRetriedSoon(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture()
+		a, _ := f.add(t, "a")
+		a.publishErr = grafana.ErrTokenRejected
+		wait := f.run(t)
+
+		// After 0, 1, 3, 7, 15, 31, 63 and then every 60 seconds.
+		assert.Len(t, wait(130*time.Second), 1+8)
+
+		f.set(nil, &a.publishErr)
+
+		assert.Equal(t, []string{"publish a"}, wait(time.Hour))
+	})
+}
+
 func TestStageErrors(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

@@ -67,11 +67,15 @@ func TestReload(t *testing.T) {
 	require.NoError(t, client.Reload(t.Context(), "/reload"))
 	assert.Equal(t, "Bearer jwt", got.Header.Get("Authorization"))
 
+	tokenFile := secret(t, "jwt")
 	client = newClient(t, url, func(c *config.Grafana) {
-		c.TokenFile, c.TokenHeader = secret(t, "jwt"), "X-JWT-Assertion"
+		c.TokenFile, c.TokenHeader = tokenFile, "X-JWT-Assertion"
 	})
 	require.NoError(t, client.Reload(t.Context(), "/reload"))
 	assert.Equal(t, "jwt", got.Header.Get("X-JWT-Assertion"))
+	require.NoError(t, os.WriteFile(tokenFile, []byte("rotated"), 0o600))
+	require.NoError(t, client.Reload(t.Context(), "/reload"))
+	assert.Equal(t, "rotated", got.Header.Get("X-JWT-Assertion"))
 	assert.Empty(t, got.Header.Get("Authorization"))
 }
 
@@ -99,6 +103,11 @@ func TestReloadErrors(t *testing.T) {
 	_, err = client.Dynamic().Resource(schema.GroupVersionResource{Group: "g", Version: "v", Resource: "r"}).
 		Namespace("default").Get(t.Context(), "x", metav1.GetOptions{})
 	require.ErrorIs(t, err, ErrUnauthorized)
+
+	withToken := newClient(t, url, func(c *config.Grafana) { c.TokenFile = secret(t, "jwt") })
+	err = withToken.Reload(t.Context(), "/")
+	require.ErrorIs(t, err, ErrTokenRejected)
+	require.NotErrorIs(t, err, ErrUnauthorized)
 
 	closed := httptest.NewServer(http.NotFoundHandler())
 	closed.Close()

@@ -229,7 +229,8 @@ func (m *Manifests) applyAll(ctx context.Context) (bool, error) {
 
 // isFatal reports whether other requests are going to fail as well.
 func isFatal(err error) bool {
-	return errors.Is(err, grafana.ErrUnauthorized) || errors.Is(err, grafana.ErrUnavailable)
+	return errors.Is(err, grafana.ErrUnauthorized) || errors.Is(err, grafana.ErrTokenRejected) ||
+		errors.Is(err, grafana.ErrUnavailable)
 }
 
 func (m *Manifests) apply(

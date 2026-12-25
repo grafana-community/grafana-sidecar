@@ -335,16 +335,25 @@ func (e *Engine) publish(ctx context.Context, u *unit) error {
 			"error", err, "retryIn", authBackoff.String())
 
 		return errBlocked
-	case errors.Is(err, grafana.ErrUnavailable) && ctx.Err() == nil:
-		e.blockBackoff = min(max(e.blockBackoff*2, minBackoff), unavailableBackoff)
-		e.blockedUntil = time.Now().Add(e.blockBackoff)
+	case errors.Is(err, grafana.ErrTokenRejected):
+		e.block(maxBackoff)
+		u.logger.Error("Grafana rejected the token, trying again", "error", err, "retryIn", e.blockBackoff.String())
 
+		return errBlocked
+	case errors.Is(err, grafana.ErrUnavailable) && ctx.Err() == nil:
+		e.block(unavailableBackoff)
 		u.logger.Warn("Grafana is not reachable, waiting for it", "error", err, "retryIn", e.blockBackoff.String())
 
 		return errBlocked
 	default:
 		return err
 	}
+}
+
+// block stops all requests to Grafana for a time that doubles up to limit.
+func (e *Engine) block(limit time.Duration) {
+	e.blockBackoff = min(max(e.blockBackoff*2, minBackoff), limit)
+	e.blockedUntil = time.Now().Add(e.blockBackoff)
 }
 
 // errBlocked means that Grafana can't be used at the moment. The reason has

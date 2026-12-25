@@ -195,11 +195,57 @@ provisioners:
 
 Reloads need a Grafana server admin. The credentials come from the environment variables `GRAFANA_API_USERNAME` and
 `GRAFANA_API_PASSWORD`, or `GRAFANA_API_TOKEN`, or from the files in the configuration. Files are read for every
-request, so they can be rotated. With `tokenHeader: X-JWT-Assertion`, a projected service account token works with the
-JWT authentication of Grafana.
+request, so they can be rotated. A token is used instead of a username and password if both are set.
 
-If Grafana rejects the credentials, the sidecar waits five minutes before the next attempt, because Grafana locks users
-after repeated failures. Files are still written in the meantime.
+If Grafana rejects the username or password, the sidecar waits five minutes before the next attempt, because Grafana
+locks users after repeated failures. A rejected token is tried again after at most one minute. Files are still written
+in the meantime.
+
+#### Service account token
+
+The sidecar can log in with the service account of its pod, so that no password has to be stored. Mount a token with its
+own audience into the sidecar:
+
+```yaml
+volumes:
+  - name: grafana-token
+    projected:
+      sources:
+        - serviceAccountToken:
+            path: token
+            audience: grafana
+            expirationSeconds: 3600
+```
+
+```yaml
+grafana:
+  tokenFile: /var/run/secrets/grafana/token   # The mount path of the volume.
+  tokenHeader: X-JWT-Assertion
+```
+
+Then let Grafana trust the tokens of the cluster. Replace `monitoring:grafana` with the namespace and the name of the
+service account:
+
+```ini
+[auth.jwt]
+enabled = true
+header_name = X-JWT-Assertion
+username_claim = sub
+auto_sign_up = true
+jwk_set_url = https://kubernetes.default.svc/openid/v1/jwks
+jwk_set_bearer_token_file = /var/run/secrets/kubernetes.io/serviceaccount/token
+tls_client_ca = /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+expect_claims = {"aud": ["grafana"]}
+role_attribute_path = sub == 'system:serviceaccount:monitoring:grafana' && 'GrafanaAdmin'
+role_attribute_strict = true
+allow_assign_grafana_admin = true
+```
+
+- Keep the comparison with `sub`. Without it, every service account in the cluster can become a Grafana admin.
+- Keep the audience. The default token of the pod is meant for the Kubernetes API and must not be sent to Grafana.
+- Grafana creates a user named after the `sub` claim at the first login.
+- Grafana reads the signing keys with the default token of the pod, so `automountServiceAccountToken` must be on.
+- Grafana has only one `[auth.jwt]` section. If users already log in through it, use one of the other credentials.
 
 ### Downloads
 

@@ -25,7 +25,11 @@ const maxErrorBody = 1024
 
 // ErrUnauthorized means that Grafana rejected the credentials. Retrying soon is
 // harmful, because Grafana locks the user after a few failed logins.
-var ErrUnauthorized = errors.New("grafana rejected the credentials")
+var ErrUnauthorized = errors.New("grafana rejected the username or password")
+
+// ErrTokenRejected means that Grafana rejected a token. This can't lock a user,
+// and a token file is replaced before the token expires.
+var ErrTokenRejected = errors.New("grafana rejected the token")
 
 // ErrUnavailable means that Grafana could not be reached at all, for example
 // because it is still starting.
@@ -108,7 +112,7 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 		req.Header.Set(t.cfg.TokenHeader, token)
 
-		return t.send(req)
+		return t.send(req, ErrTokenRejected)
 	}
 
 	username, err := secretfile.Lookup(t.cfg.UsernameFile, "GRAFANA_API_USERNAME")
@@ -125,11 +129,11 @@ func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		req.SetBasicAuth(username, password)
 	}
 
-	return t.send(req)
+	return t.send(req, ErrUnauthorized)
 }
 
 // send marks connection errors, but not timeouts of requests that take long.
-func (t *authTransport) send(req *http.Request) (*http.Response, error) {
+func (t *authTransport) send(req *http.Request, unauthorized error) (*http.Response, error) {
 	res, err := t.next.RoundTrip(req)
 	if err == nil && res.StatusCode == http.StatusUnauthorized {
 		// An error, so that it looks the same to all users of the client.
@@ -137,7 +141,7 @@ func (t *authTransport) send(req *http.Request) (*http.Response, error) {
 
 		body, _ := io.ReadAll(io.LimitReader(res.Body, maxErrorBody)) //nolint:errcheck // Only for the message.
 
-		return nil, fmt.Errorf("%w: %s", ErrUnauthorized, oneLine(body))
+		return nil, fmt.Errorf("%w: %s", unauthorized, oneLine(body))
 	}
 
 	if err == nil || req.Context().Err() != nil {

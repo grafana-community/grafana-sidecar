@@ -56,6 +56,13 @@ kubectl apply -f - <"$here/resources.yaml" >/dev/null
 key=$(openssl genrsa -traditional 2048 2>/dev/null | base64 | tr -d '\n')
 sed "s|PRIVATE_KEY|$key|" "$here/git-sync.yaml" | kubectl apply -f - >/dev/null
 
+# What the projected volumes of a pod would contain.
+kubectl create serviceaccount grafana >/dev/null
+kubectl create token grafana --audience grafana >"$work/token"
+kubectl create token grafana >"$work/api-token"
+docker exec "$id-k3s" cat /var/lib/rancher/k3s/server/tls/server-ca.crt >"$work/ca.crt"
+chmod 0644 "$work"/*
+
 docker volume create "$id-provisioning" >/dev/null
 docker volume create "$id-dashboards" >/dev/null
 docker run --rm --user 0 --entrypoint sh -v "$id-provisioning:/etc/grafana/provisioning" -v "$id-dashboards:/tmp/dashboards" \
@@ -63,7 +70,7 @@ docker run --rm --user 0 --entrypoint sh -v "$id-provisioning:/etc/grafana/provi
     cp /e2e/provider.yaml dashboards/ && chown -R 472:0 /etc/grafana/provisioning /tmp/dashboards'
 
 docker run -d --name "$id-sidecar" --network "$id" --read-only --cap-drop ALL \
-  -e KUBECONFIG=/kube/kubeconfig -e GRAFANA_API_USERNAME=admin -e GRAFANA_API_PASSWORD=secret \
+  -e KUBECONFIG=/kube/kubeconfig \
   -v "$work:/kube:ro" -v "$here:/e2e:ro" \
   -v "$id-provisioning:/etc/grafana/provisioning" -v "$id-dashboards:/tmp/dashboards" \
   "$IMAGE" --config.file=/e2e/config.yaml --log.format=logfmt >/dev/null
@@ -71,6 +78,14 @@ eventually "sidecar is ready before Grafana runs" ready
 
 # Joining the network of the sidecar is what containers of a pod do.
 docker run -d --name "$id-grafana" --network "container:$id-sidecar" -e GF_SECURITY_ADMIN_PASSWORD=secret \
+  -e GF_AUTH_JWT_ENABLED=true -e GF_AUTH_JWT_HEADER_NAME=X-JWT-Assertion \
+  -e GF_AUTH_JWT_USERNAME_CLAIM=sub -e GF_AUTH_JWT_AUTO_SIGN_UP=true \
+  -e GF_AUTH_JWT_JWK_SET_URL="https://$id-k3s:6443/openid/v1/jwks" \
+  -e GF_AUTH_JWT_JWK_SET_BEARER_TOKEN_FILE=/kube/api-token -e GF_AUTH_JWT_TLS_CLIENT_CA=/kube/ca.crt \
+  -e GF_AUTH_JWT_EXPECT_CLAIMS='{"aud": ["grafana"]}' \
+  -e GF_AUTH_JWT_ROLE_ATTRIBUTE_PATH="sub == 'system:serviceaccount:default:grafana' && 'GrafanaAdmin'" \
+  -e GF_AUTH_JWT_ROLE_ATTRIBUTE_STRICT=true -e GF_AUTH_JWT_ALLOW_ASSIGN_GRAFANA_ADMIN=true \
+  -v "$work:/kube:ro" \
   -v "$id-provisioning:/etc/grafana/provisioning" -v "$id-dashboards:/tmp/dashboards" "$GRAFANA_IMAGE" >/dev/null
 
 folder=/apis/folder.grafana.app/v1/namespaces/default/folders/e2e
