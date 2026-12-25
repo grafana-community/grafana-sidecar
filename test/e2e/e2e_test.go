@@ -167,7 +167,12 @@ func TestSidecar(t *testing.T) {
 		p.eventually(t, "/api/datasources/uid/e2e")
 		p.eventually(t, "/api/v1/provisioning/contact-points", `"name":"e2e"`)
 		p.eventually(t, "/api/dashboards/uid/file")
+		p.eventually(t, "/api/dashboards/uid/between")
 		p.eventuallyReloads(t, "dashboard-files", 1)
+
+		// Nothing changed since the init container wrote these.
+		p.eventuallyReloads(t, "datasources", 0)
+		p.eventuallyReloads(t, "alerting", 0)
 	})
 
 	t.Run("burst of files needs one reload", func(t *testing.T) {

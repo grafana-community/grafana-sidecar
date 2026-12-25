@@ -427,6 +427,32 @@ place, and `reload.initial: false` avoids a needless reload.
 The service account needs `get`, `list` and `watch` for the ConfigMaps and Secrets it reads. With `names`, the
 permissions can be limited with `resourceNames`; together with `method: poll`, `get` is enough.
 
+### Clusters without native sidecars
+
+Kubernetes before 1.29 doesn't support native sidecars by default. Run the sidecar twice there, with the same image,
+configuration and volumes:
+
+```yaml
+initContainers:
+  - name: grafana-sidecar-init
+    image: ghcr.io/grafana-community/grafana-sidecar
+    args: [--once]
+    volumeMounts: &sidecarMounts
+      - {name: sidecar-config, mountPath: /etc/grafana-sidecar}
+      - {name: provisioning, mountPath: /etc/grafana/provisioning}
+containers:
+  - name: grafana-sidecar
+    image: ghcr.io/grafana-community/grafana-sidecar
+    volumeMounts: *sidecarMounts
+  - name: grafana
+    # ...
+```
+
+- The init container writes all files and exits, so Grafana starts with them. It skips everything that goes to the API of
+  Grafana, and never contacts Grafana. If something can't be read or written, it fails, and Kubernetes starts it again.
+- The normal container continues with the state in the volumes. It only reloads Grafana for files that have changed since
+  the init container ran, and it applies what goes to the API as soon as Grafana is up.
+
 ## Coming from k8s-sidecar
 
 Dashboards go to the API by default, so the shared volume and the dashboard provider for them can be removed. Grafana

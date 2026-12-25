@@ -212,12 +212,29 @@ func startPod(t *testing.T) *pod {
 	p.grafanaURL, err = sandbox.PortEndpoint(t.Context(), grafanaPort, "http")
 	require.NoError(t, err)
 
-	p.sidecar = run(t, image(), volumes, inPod(false),
-		testcontainers.WithEnv(map[string]string{"KUBECONFIG": "/kube/kubeconfig", "POD_NAMESPACE": namespace}),
-		kubeFiles(files, "kubeconfig", "token"),
-		testcontainers.WithFiles(file("/config.yaml", readFile(t, "config.yaml"))),
-		testcontainers.WithCmd("--config.file=/config.yaml", "--log.format=logfmt"),
-	)
+	sidecar := func(opts ...testcontainers.ContainerCustomizer) testcontainers.Container {
+		return run(t, image(), append([]testcontainers.ContainerCustomizer{
+			volumes, inPod(false),
+			testcontainers.WithEnv(map[string]string{"KUBECONFIG": "/kube/kubeconfig", "POD_NAMESPACE": namespace}),
+			kubeFiles(files, "kubeconfig", "token"),
+			testcontainers.WithFiles(file("/config.yaml", readFile(t, "config.yaml"))),
+			testcontainers.WithCmd("--config.file=/config.yaml", "--log.format=logfmt"),
+		}, opts...)...)
+	}
+
+	// Without native sidecars, an init container has to write the files. It
+	// can't wait for Grafana, although the configuration also needs its API.
+	once := sidecar(testcontainers.WithCmdArgs("--once"), testcontainers.WithWaitStrategy(wait.ForExit()))
+	logOnFailure(t, "init container", once)
+
+	state, err := once.State(t.Context())
+	require.NoError(t, err)
+	require.Zero(t, state.ExitCode, "the init container failed")
+
+	// Only this has to be reloaded later.
+	createConfigMap(t, client, configMap("between", "grafana_dashboard_file", "between.json", dashboard("between")))
+
+	p.sidecar = sidecar()
 	logOnFailure(t, "sidecar", p.sidecar)
 
 	// Grafana may only start when all files are in place.
