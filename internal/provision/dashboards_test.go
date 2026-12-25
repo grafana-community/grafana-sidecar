@@ -1,0 +1,289 @@
+package provision
+
+import (
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic/fake"
+	clienttesting "k8s.io/client-go/testing"
+
+	"github.com/grafana-community/grafana-sidecar/internal/config"
+	"github.com/grafana-community/grafana-sidecar/internal/kube"
+)
+
+var (
+	dashboards = schema.GroupVersionResource{Group: "dashboard.grafana.app", Version: "v1", Resource: "dashboards"}
+	folders    = schema.GroupVersionResource{Group: "folder.grafana.app", Version: "v1", Resource: "folders"}
+)
+
+func newDashboardClient(existing ...runtime.Object) *fake.FakeDynamicClient {
+	return fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{dashboards: "DashboardList", folders: "FolderList"}, existing...)
+}
+
+func newDashboards(t *testing.T, client *fake.FakeDynamicClient, change func(*config.Provisioner)) *Dashboards {
+	t.Helper()
+
+	cfg, err := config.Parse([]byte("provisioners: [{type: dashboards}]"), "default")
+	require.NoError(t, err)
+
+	p := &cfg.Provisioners[0]
+	if change != nil {
+		change(p)
+	}
+
+	return NewDashboards(p, cfg.Downloads, "default", &fakeAPI{client}, slog.New(slog.DiscardHandler))
+}
+
+func syncDashboards(t *testing.T, d *Dashboards, objects ...kube.Object) bool {
+	t.Helper()
+	require.NoError(t, d.Stage(t.Context(), objects))
+
+	return publishDashboards(t, d)
+}
+
+func publishDashboards(t *testing.T, d *Dashboards) bool {
+	t.Helper()
+
+	changed, err := d.Publish(t.Context())
+	require.NoError(t, err)
+
+	return changed
+}
+
+func listNames(t *testing.T, client *fake.FakeDynamicClient, gvr schema.GroupVersionResource) map[string]*unstructured.Unstructured {
+	t.Helper()
+
+	list, err := client.Resource(gvr).Namespace("default").List(t.Context(), metav1.ListOptions{})
+	require.NoError(t, err)
+
+	result := map[string]*unstructured.Unstructured{}
+	for i := range list.Items {
+		result[list.Items[i].GetName()] = &list.Items[i]
+	}
+
+	return result
+}
+
+func inFolder(name, folder string, data map[string]string) kube.Object {
+	obj := object(name, data)
+	obj.Annotations = map[string]string{config.DefaultFolderAnnotation: folder}
+
+	return obj
+}
+
+func TestDashboardsLifecycle(t *testing.T) {
+	t.Parallel()
+
+	client := newDashboardClient()
+	d := newDashboards(t, client, nil)
+	a := object("a", map[string]string{
+		"a.json":    `{"uid":"a","id":7,"version":3,"title":"A","schemaVersion":41}`,
+		"notes.txt": "ignored",
+	})
+	b := object("b", map[string]string{"b.json": `{"title":"B"}`})
+
+	assert.True(t, syncDashboards(t, d, a, b))
+
+	got := listNames(t, client, dashboards)
+	require.Len(t, got, 2)
+	assert.Equal(t, map[string]any{"title": "A", "schemaVersion": int64(41)}, got["a"].Object["spec"])
+	assert.Equal(t, "kubectl", got["a"].GetAnnotations()["grafana.app/managedBy"])
+	assert.Empty(t, got["a"].GetAnnotations()["grafana.app/folder"])
+
+	// Nothing to do, and no request per dashboard.
+	client.ClearActions()
+	assert.False(t, syncDashboards(t, d, a, b))
+	assert.Len(t, client.Actions(), 1)
+
+	a.Text["a.json"] = `{"uid":"a","title":"A2"}`
+
+	assert.True(t, syncDashboards(t, d, a))
+
+	got = listNames(t, client, dashboards)
+	require.Len(t, got, 1)
+	assert.Equal(t, map[string]any{"title": "A2"}, got["a"].Object["spec"])
+}
+
+func TestDashboardsKeepsWhatIsBroken(t *testing.T) {
+	t.Parallel()
+
+	client := newDashboardClient()
+	d := newDashboards(t, client, nil)
+	a, b := object("a", map[string]string{"a.json": `{"uid":"a","title":"A"}`}), object("b", map[string]string{"b.json": `{"uid":"b","title":"B"}`})
+	require.True(t, syncDashboards(t, d, a, b))
+
+	// A broken dashboard is kept, but doesn't keep others from being deleted.
+	for _, broken := range []string{"{", `{"uid":"a"}`} {
+		a.Text["a.json"] = broken
+		syncDashboards(t, d, a)
+		assert.Len(t, listNames(t, client, dashboards), 1)
+		assert.Contains(t, listNames(t, client, dashboards), "a")
+	}
+}
+
+func TestDashboardsConflict(t *testing.T) {
+	t.Parallel()
+
+	foreign := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"title": "Foreign"}}}
+	foreign.SetGroupVersionKind(dashboardKind)
+	foreign.SetNamespace("default")
+	foreign.SetName("foreign")
+
+	client := newDashboardClient(foreign)
+	d := newDashboards(t, client, nil)
+	older, newer := object("z", map[string]string{"a.json": `{"uid":"a","title":"older"}`}), object("a", map[string]string{"a.json": `{"uid":"a","title":"newer"}`})
+	title := func() any { return listNames(t, client, dashboards)["a"].Object["spec"].(map[string]any)["title"] } //nolint:forcetypeassert // Always a map.
+
+	require.True(t, syncDashboards(t, d, older, newer))
+	assert.Equal(t, "older", title())
+	require.True(t, syncDashboards(t, d, newer))
+	assert.Equal(t, "newer", title())
+	require.True(t, syncDashboards(t, d))
+	assert.Len(t, listNames(t, client, dashboards), 1, "others are not deleted")
+}
+
+func TestDashboardsFolders(t *testing.T) {
+	t.Parallel()
+
+	folder := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"title": "Team"}}}
+	folder.SetGroupVersionKind(folderKind)
+	folder.SetNamespace("default")
+	folder.SetName("team-uid")
+
+	client := newDashboardClient(folder)
+	d := newDashboards(t, client, nil)
+
+	a := inFolder("a", "Team/Sub", map[string]string{"a.json": `{"uid":"a","title":"A"}`})
+	b := inFolder("b", "/Team", map[string]string{"b.json": `{"uid":"b","title":"B"}`})
+	require.True(t, syncDashboards(t, d, a, b))
+
+	all := listNames(t, client, folders)
+	require.Len(t, all, 2)
+
+	sub := listNames(t, client, dashboards)["a"].GetAnnotations()["grafana.app/folder"]
+	require.Contains(t, all, sub)
+	assert.Equal(t, "team-uid", all[sub].GetAnnotations()["grafana.app/folder"])
+	assert.Equal(t, "team-uid", listNames(t, client, dashboards)["b"].GetAnnotations()["grafana.app/folder"])
+
+	// It moves to the top level.
+	a.Annotations = nil
+
+	require.True(t, syncDashboards(t, d, a, b))
+	assert.Empty(t, listNames(t, client, dashboards)["a"].GetAnnotations()["grafana.app/folder"])
+}
+
+func TestDashboardsFolderSettings(t *testing.T) {
+	t.Parallel()
+
+	d := newDashboards(t, newDashboardClient(), func(p *config.Provisioner) {
+		p.Folder, p.FolderPerNamespace = "Base", true
+	})
+
+	for annotation, want := range map[string]string{"": "Base/ns", "x/y": "Base/ns/x/y", "/top": "top", "../../..": ""} {
+		sources := d.collect([]kube.Object{inFolder("a", annotation, map[string]string{"a.json": "{}"})})
+		require.Len(t, sources, 1)
+		assert.Equal(t, want, sources[0].folder)
+	}
+}
+
+func TestDashboardsObject(t *testing.T) {
+	t.Parallel()
+
+	client := newDashboardClient()
+	d := newDashboards(t, client, nil)
+	syncDashboards(t, d, object("a", map[string]string{"a.json": `{
+		"apiVersion": "dashboard.grafana.app/v1", "kind": "Dashboard",
+		"metadata": {"name": "obj", "namespace": "other", "resourceVersion": "5", "labels": {"team": "a"},
+			"annotations": {"grafana.app/createdBy": "x", "keep": "y"}},
+		"spec": {"title": "Object"}, "status": {}}`}))
+
+	got := listNames(t, client, dashboards)["obj"]
+	require.NotNil(t, got)
+	assert.Equal(t, "a", got.GetLabels()["team"])
+	assert.Equal(t, "y", got.GetAnnotations()["keep"])
+	assert.NotContains(t, got.GetAnnotations(), "grafana.app/createdBy")
+	assert.NotContains(t, got.Object, "status")
+
+	raw, err := convertDashboard(&config.Dashboard{Title: "New"},
+		[]byte(`{"apiVersion":"dashboard.grafana.app/v2","kind":"Dashboard","spec":{"title":"Old"}}`))
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"apiVersion":"dashboard.grafana.app/v2","kind":"Dashboard","spec":{"title":"New"}}`, string(raw))
+}
+
+func TestDashboardsDownload(t *testing.T) {
+	t.Parallel()
+
+	var fail atomic.Bool
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if fail.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+
+		_, _ = w.Write([]byte(`{"title":"Downloaded"}`))
+	}))
+	t.Cleanup(server.Close)
+
+	client := newDashboardClient()
+	change := func(p *config.Provisioner) {
+		p.Dashboards = []config.Dashboard{{Path: "Team/a.json", URL: server.URL, Title: "Renamed"}}
+	}
+	d := newDashboards(t, client, change)
+	fromURL := object("a", map[string]string{"b.json.url": server.URL})
+
+	require.True(t, syncDashboards(t, d, fromURL))
+	require.Len(t, listNames(t, client, dashboards), 2)
+	assert.Less(t, d.Resync(), d.cfg.ResyncInterval.Duration)
+
+	// After a restart there is no cache, but nothing gets lost.
+	fail.Store(true)
+
+	d = newDashboards(t, client, change)
+
+	var partial *PartialError
+
+	require.ErrorAs(t, d.Stage(t.Context(), []kube.Object{fromURL}), &partial)
+	assert.False(t, publishDashboards(t, d))
+	assert.Len(t, listNames(t, client, dashboards), 2)
+}
+
+func TestDashboardsErrors(t *testing.T) {
+	t.Parallel()
+
+	client := newDashboardClient()
+	client.PrependReactor("create", "dashboards", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		create, ok := action.(clienttesting.CreateAction)
+		require.True(t, ok)
+
+		obj, ok := create.GetObject().(*unstructured.Unstructured)
+		require.True(t, ok)
+
+		if obj.GetName() == "a" {
+			return true, nil, apierrors.NewBadRequest("no")
+		}
+
+		return false, nil, nil
+	})
+
+	d := newDashboards(t, client, nil)
+	require.NoError(t, d.Stage(t.Context(), []kube.Object{
+		object("a", map[string]string{"a.json": `{"uid":"a","title":"A"}`, "b.json": `{"uid":"b","title":"B"}`}),
+	}))
+
+	changed, err := d.Publish(t.Context())
+	require.ErrorContains(t, err, "dashboard a: no")
+	assert.True(t, changed)
+	assert.Contains(t, listNames(t, client, dashboards), "b")
+}

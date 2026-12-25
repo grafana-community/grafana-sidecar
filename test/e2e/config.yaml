@@ -8,6 +8,16 @@ provisioners:
     namespaces: [ALL]
   - type: dashboards
     namespaces: [ALL]
+    dashboards:
+      - path: default/download.json
+        url: http://k3s:8001/e2e/download.json
+        title: Downloaded
+        inputs: {DS_PROMETHEUS: e2e}
+  - type: dashboards
+    name: dashboard-files
+    target: files
+    labelSelector: grafana_dashboard_file
+    namespaces: [ALL]
   - type: manifests
     namespaces: [ALL]
     resources:

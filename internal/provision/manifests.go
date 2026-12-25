@@ -280,14 +280,11 @@ func (m *Manifests) apply(
 		return false, err
 	}
 
-	owned := existing.GetLabels()[provisionerLabel] == m.cfg.Name
-	have, want := existing.GetAnnotations(), desired.GetAnnotations()
-
-	if owned && have[specChecksum] == want[specChecksum] && have[secureChecksum] == want[secureChecksum] {
+	if upToDate(existing, desired) {
 		return false, nil
 	}
 
-	if !owned {
+	if existing.GetLabels()[provisionerLabel] != m.cfg.Name {
 		logger.Warn("Taking over an object that was not created by this provisioner")
 	}
 
@@ -298,6 +295,15 @@ func (m *Manifests) apply(
 	logger.Info("Updated object")
 
 	return true, nil
+}
+
+// upToDate reports whether existing was made from the same manifest as desired
+// by the same provisioner.
+func upToDate(existing, desired *unstructured.Unstructured) bool {
+	have, want := existing.GetAnnotations(), desired.GetAnnotations()
+
+	return existing.GetLabels()[provisionerLabel] == desired.GetLabels()[provisionerLabel] &&
+		have[specChecksum] == want[specChecksum] && have[secureChecksum] == want[secureChecksum]
 }
 
 // desired returns the object to send. existing is nil if it has to be created.

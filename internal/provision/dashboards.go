@@ -1,0 +1,519 @@
+package provision
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"maps"
+	"path"
+	"slices"
+	"strings"
+	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/json"
+	"k8s.io/client-go/dynamic"
+
+	"github.com/grafana-community/grafana-sidecar/internal/config"
+	"github.com/grafana-community/grafana-sidecar/internal/download"
+	"github.com/grafana-community/grafana-sidecar/internal/kube"
+)
+
+const (
+	dashboardGroup = "dashboard.grafana.app"
+	dashboardExt   = ".json"
+
+	// folderAnnotation is the UID of the folder an object is in. It is empty for
+	// objects at the top level.
+	folderAnnotation = grafanaPrefix + "folder"
+
+	// sourceAnnotation is where the dashboard comes from. A dashboard is kept
+	// while its source can't be read.
+	sourceAnnotation = "grafana-sidecar/source"
+)
+
+var (
+	// The first versions with a stable API. Classic dashboards are the spec of v1.
+	dashboardKind = schema.GroupVersionKind{Group: dashboardGroup, Version: "v1", Kind: "Dashboard"}
+	folderKind    = schema.GroupVersionKind{Group: "folder.grafana.app", Version: "v1", Kind: "Folder"}
+)
+
+// Dashboards sends dashboards to the API of Grafana. In contrast to files,
+// this needs no shared volume, no dashboard provider and no reload.
+type Dashboards struct {
+	cfg       *config.Provisioner
+	downloads config.Downloads
+	client    *download.Client
+	manifests *Manifests
+	logger    *slog.Logger
+
+	configured []dashboardSource
+	wanted     map[string]*wantedDashboard
+	// failed has the sources that could not be read.
+	failed  map[string]bool
+	refresh bool
+}
+
+// dashboardSource is a file with a dashboard, or a download of one.
+type dashboardSource struct {
+	origin   string
+	folder   string
+	data     []byte
+	download string
+	request  download.Request
+}
+
+type wantedDashboard struct {
+	manifest *unstructured.Unstructured
+	// folder is a path of titles. It is empty if the manifest decides.
+	folder string
+}
+
+// NewDashboards creates a Dashboards provisioner.
+func NewDashboards(
+	cfg *config.Provisioner, downloads config.Downloads, namespace string, api API, logger *slog.Logger,
+) *Dashboards {
+	d := &Dashboards{
+		cfg:       cfg,
+		downloads: downloads,
+		client:    download.New(downloads),
+		manifests: NewManifests(cfg, namespace, api, logger),
+		logger:    logger,
+	}
+
+	for i := range cfg.Dashboards {
+		c := &cfg.Dashboards[i]
+		origin := "dashboard " + c.Path
+		d.configured = append(d.configured, dashboardSource{
+			origin: origin, folder: d.folder(path.Dir(c.Path)), download: origin, request: dashboardRequest(c),
+		})
+	}
+
+	return d
+}
+
+// folder returns the path of a folder, which is relative to the configured one
+// unless it starts with a slash.
+func (d *Dashboards) folder(dir string) string {
+	if !path.IsAbs(dir) {
+		dir = path.Join("/", d.cfg.Folder, dir)
+	}
+
+	return strings.Trim(path.Clean(dir), "/")
+}
+
+// Stage downloads and parses all dashboards.
+func (d *Dashboards) Stage(ctx context.Context, objects []kube.Object) error {
+	sources := slices.Concat(d.configured, d.collect(objects))
+	requests := map[string]download.Request{}
+	d.refresh = false
+
+	for i := range sources {
+		if s := &sources[i]; s.download != "" {
+			requests[s.download] = s.request
+			d.refresh = d.refresh || !s.request.Immutable
+		}
+	}
+
+	downloaded := d.client.FetchAll(ctx, requests)
+
+	d.wanted, d.failed = make(map[string]*wantedDashboard, len(sources)), map[string]bool{}
+
+	var errs []error
+
+	used := map[string]string{}
+
+	for i := range sources {
+		s := &sources[i]
+
+		if s.download != "" {
+			result := downloaded[s.download]
+			s.data = result.Data
+
+			if result.Err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", s.origin, result.Err))
+			}
+
+			if result.Data == nil {
+				d.failed[s.origin] = true
+				continue
+			}
+		}
+
+		dashboard, err := parseDashboard(s)
+		if err != nil {
+			d.failed[s.origin] = true
+
+			d.logger.Error("Skipping invalid dashboard", "source", s.origin, "error", err)
+
+			continue
+		}
+
+		name := dashboard.manifest.GetName()
+		if other, ok := used[name]; ok {
+			d.logger.Warn("The same dashboard is provided more than once",
+				"uid", name, "used", other, "ignored", s.origin)
+
+			continue
+		}
+
+		used[name], d.wanted[name] = s.origin, dashboard
+	}
+
+	if len(errs) > 0 {
+		return &PartialError{Err: errors.Join(errs...)}
+	}
+
+	return nil
+}
+
+// collect returns the dashboards in the resources, oldest first.
+func (d *Dashboards) collect(objects []kube.Object) []dashboardSource {
+	var sources []dashboardSource
+
+	for i := range objects {
+		obj := &objects[i]
+
+		folder := obj.Annotations[d.cfg.FolderAnnotation]
+		if d.cfg.FolderPerNamespace && !path.IsAbs(folder) {
+			folder = path.Join(obj.Namespace, folder)
+		}
+
+		data := maps.Clone(obj.Binary)
+		if data == nil {
+			data = make(map[string][]byte, len(obj.Text))
+		}
+
+		for key, text := range obj.Text {
+			data[key] = []byte(text)
+		}
+
+		for _, key := range slices.Sorted(maps.Keys(data)) {
+			s := dashboardSource{
+				origin: fmt.Sprintf("key %s of %s", key, obj), folder: d.folder(folder), data: data[key],
+			}
+			filename := key
+
+			if name, ok := strings.CutSuffix(key, urlSuffix); ok && *d.downloads.Enabled {
+				filename, s.data = name, nil
+				s.request.URL = string(data[key])
+				s.download = "url " + s.request.URL
+			}
+
+			if path.Ext(filename) != dashboardExt {
+				d.logger.Warn("Skipping key, because its name doesn't end in .json", "resource", obj.String(), "key", key)
+				continue
+			}
+
+			sources = append(sources, s)
+		}
+	}
+
+	return sources
+}
+
+// parseDashboard turns the JSON of a dashboard into an API object. It accepts
+// classic dashboards and objects of the dashboard API.
+func parseDashboard(s *dashboardSource) (*wantedDashboard, error) {
+	content, err := decodeDashboard(s.data)
+	if err != nil {
+		return nil, err
+	}
+
+	manifest, folder := &unstructured.Unstructured{}, s.folder
+
+	if isDashboardObject(content) {
+		source := unstructured.Unstructured{Object: content}
+		manifest.SetAPIVersion(source.GetAPIVersion())
+		manifest.SetName(source.GetName())
+		manifest.SetLabels(withoutGrafanaKeys(source.GetLabels()))
+		manifest.SetAnnotations(withoutGrafanaKeys(source.GetAnnotations()))
+		manifest.Object["spec"] = content["spec"]
+	} else {
+		manifest.SetAPIVersion(dashboardKind.GroupVersion().String())
+
+		if uid, ok := content["uid"].(string); ok {
+			manifest.SetName(uid)
+		}
+
+		// Grafana manages these itself. An ID could belong to another dashboard.
+		delete(content, "uid")
+		delete(content, "id")
+		delete(content, "version")
+
+		manifest.Object["spec"] = content
+	}
+
+	if title, _, _ := unstructured.NestedString(manifest.Object, "spec", "title"); title == "" { //nolint:errcheck // Same as a missing title.
+		return nil, errors.New("the title is missing")
+	}
+
+	if manifest.GetName() == "" {
+		manifest.SetName(stableUID(s.origin))
+	}
+
+	manifest.SetKind(dashboardKind.Kind)
+
+	annotations := manifest.GetAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+
+	annotations[sourceAnnotation] = s.origin
+	// Grafana rejects changes in the UI if a dashboard has a manager. It only
+	// knows a fixed set of them.
+	annotations[grafanaPrefix+"managedBy"] = "kubectl"
+	annotations[grafanaPrefix+"managerId"] = managedByValue
+	manifest.SetAnnotations(annotations)
+
+	return &wantedDashboard{manifest: manifest, folder: folder}, nil
+}
+
+func withoutGrafanaKeys(m map[string]string) map[string]string {
+	result := maps.Clone(m)
+	maps.DeleteFunc(result, func(key, _ string) bool { return strings.HasPrefix(key, grafanaPrefix) })
+
+	return result
+}
+
+// stableUID derives a UID for something that has none.
+func stableUID(s string) string {
+	sum, _ := checksum(s) //nolint:errcheck // Strings can always be encoded.
+	return "sidecar-" + sum[:24]
+}
+
+// Publish creates and updates dashboards and their folders, and deletes the
+// dashboards whose source is gone. It returns whether anything changed.
+func (d *Dashboards) Publish(ctx context.Context) (bool, error) {
+	client, err := d.resource(ctx, dashboardKind)
+	if err != nil {
+		return false, err
+	}
+
+	owned := labels.SelectorFromSet(labels.Set{managedByLabel: managedByValue, provisionerLabel: d.cfg.Name})
+
+	items, err := listAll(ctx, client, owned.String())
+	if err != nil {
+		return false, fmt.Errorf("list dashboards: %w", err)
+	}
+
+	existing := make(map[string]*unstructured.Unstructured, len(items))
+	for i := range items {
+		// Don't rely on the server for the decision to delete something.
+		if owned.Matches(labels.Set(items[i].GetLabels())) {
+			existing[items[i].GetName()] = &items[i]
+		}
+	}
+
+	changed, err := d.applyAll(ctx, existing)
+	if isFatal(err) {
+		return changed, err
+	}
+
+	errs := []error{err}
+
+	if *d.cfg.Prune {
+		for _, name := range slices.Sorted(maps.Keys(existing)) {
+			source := existing[name].GetAnnotations()[sourceAnnotation]
+			if d.wanted[name] != nil || d.failed[source] || existing[name].GetDeletionTimestamp() != nil {
+				continue
+			}
+
+			if err := client.Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+				errs = append(errs, fmt.Errorf("delete dashboard %s: %w", name, err))
+				continue
+			}
+
+			changed = true
+
+			d.logger.Info("Deleted dashboard", "uid", name, "source", source)
+		}
+	}
+
+	return changed, errors.Join(errs...)
+}
+
+func (d *Dashboards) applyAll(ctx context.Context, existing map[string]*unstructured.Unstructured) (bool, error) {
+	var (
+		errs    []error
+		changed bool
+		folders *folderTree
+	)
+
+	plurals := map[schema.GroupVersionKind]string{}
+
+	for _, name := range slices.Sorted(maps.Keys(d.wanted)) {
+		w := d.wanted[name]
+		uid := ""
+
+		if w.folder != "" {
+			var err error
+
+			if folders == nil {
+				if folders, err = d.loadFolders(ctx); err != nil {
+					return changed, err
+				}
+			}
+
+			if uid, err = folders.ensure(ctx, w.folder); err != nil {
+				if isFatal(err) {
+					return changed, err
+				}
+
+				errs = append(errs, fmt.Errorf("dashboard %s: %w", name, err))
+
+				continue
+			}
+		}
+
+		manifest := w.manifest.DeepCopy()
+		annotations := manifest.GetAnnotations()
+		annotations[folderAnnotation] = uid
+		manifest.SetAnnotations(annotations)
+
+		if e := existing[name]; e != nil {
+			desired, err := d.manifests.desired(manifest, e)
+			if err != nil {
+				return changed, err
+			}
+
+			if upToDate(e, desired) {
+				continue
+			}
+		}
+
+		applied, err := d.manifests.apply(ctx, manifest, plurals)
+		changed = changed || applied
+
+		if isFatal(err) {
+			return changed, err
+		}
+
+		if err != nil {
+			errs = append(errs, fmt.Errorf("dashboard %s: %w", name, err))
+		}
+	}
+
+	return changed, errors.Join(errs...)
+}
+
+func (d *Dashboards) resource(ctx context.Context, kind schema.GroupVersionKind) (dynamic.ResourceInterface, error) {
+	plural, err := d.manifests.grafana.ResourceName(ctx, kind.Group, kind.Version, kind.Kind)
+	if err != nil {
+		return nil, err
+	}
+
+	if plural == "" {
+		return nil, fmt.Errorf("this Grafana does not serve %s, use Grafana 13.4 or later or target: files", kind)
+	}
+
+	return d.manifests.grafana.Dynamic().Resource(kind.GroupVersion().WithResource(plural)).
+		Namespace(d.manifests.namespace), nil
+}
+
+// folderTree finds folders by the titles on the path to them.
+type folderTree struct {
+	client dynamic.ResourceInterface
+	owner  *Dashboards
+	uids   map[folderKey]string
+}
+
+type folderKey struct{ parent, title string }
+
+func (d *Dashboards) loadFolders(ctx context.Context) (*folderTree, error) {
+	client, err := d.resource(ctx, folderKind)
+	if err != nil {
+		return nil, err
+	}
+
+	items, err := listAll(ctx, client, "")
+	if err != nil {
+		return nil, fmt.Errorf("list folders: %w", err)
+	}
+
+	tree := &folderTree{client: client, owner: d, uids: make(map[folderKey]string, len(items))}
+
+	// Titles are not unique, so make sure that it is always the same folder.
+	slices.SortFunc(items, func(a, b unstructured.Unstructured) int { return strings.Compare(a.GetName(), b.GetName()) })
+
+	for i := range items {
+		title, _, _ := unstructured.NestedString(items[i].Object, "spec", "title") //nolint:errcheck // Same as a missing title.
+		key := folderKey{parent: items[i].GetAnnotations()[folderAnnotation], title: title}
+
+		if _, ok := tree.uids[key]; !ok {
+			tree.uids[key] = items[i].GetName()
+		}
+	}
+
+	return tree, nil
+}
+
+// ensure returns the UID of the folder and creates it if needed. Folders are
+// never deleted, because they can contain other things.
+func (t *folderTree) ensure(ctx context.Context, folder string) (string, error) {
+	parent := ""
+
+	for title := range strings.SplitSeq(folder, "/") {
+		key := folderKey{parent: parent, title: title}
+
+		uid, ok := t.uids[key]
+		if !ok {
+			uid = stableUID("folder " + parent + "/" + title)
+
+			manifest := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"title": title}}}
+			manifest.SetGroupVersionKind(folderKind)
+			manifest.SetName(uid)
+			manifest.SetNamespace(t.owner.manifests.namespace)
+			manifest.SetLabels(map[string]string{managedByLabel: managedByValue})
+			manifest.SetAnnotations(map[string]string{folderAnnotation: parent})
+
+			// It exists if somebody renamed or moved it.
+			_, err := t.client.Create(ctx, manifest, metav1.CreateOptions{})
+			if err != nil && !apierrors.IsAlreadyExists(err) {
+				return "", fmt.Errorf("create folder %q: %w", title, err)
+			}
+
+			if err == nil {
+				t.owner.logger.Info("Created folder", "title", title, "uid", uid)
+			}
+
+			t.uids[key] = uid
+		}
+
+		parent = uid
+	}
+
+	return parent, nil
+}
+
+// Resync returns how often Stage and Publish should run without a change.
+func (d *Dashboards) Resync() time.Duration {
+	resync, refresh := d.cfg.ResyncInterval.Duration, d.downloads.RefreshInterval.Duration
+	if d.refresh && refresh > 0 && (resync == 0 || refresh < resync) {
+		return refresh
+	}
+
+	return resync
+}
+
+func isDashboardObject(content map[string]any) bool {
+	version, _ := content["apiVersion"].(string) //nolint:errcheck // Not an object then.
+	_, hasSpec := content["spec"].(map[string]any)
+
+	return strings.HasPrefix(version, dashboardGroup+"/") && content["kind"] == dashboardKind.Kind && hasSpec
+}
+
+// decodeDashboard returns numbers in the types that unstructured objects need.
+func decodeDashboard(raw []byte) (map[string]any, error) {
+	content := &unstructured.Unstructured{}
+	if err := json.Unmarshal(raw, &content.Object); err != nil || content.Object == nil {
+		return nil, errNotJSON
+	}
+
+	return content.Object, nil
+}

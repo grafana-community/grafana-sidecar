@@ -1,4 +1,4 @@
-// Package download fetches the content of "*.url" keys.
+// Package download fetches files over HTTP.
 package download
 
 import (
@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,8 @@ const (
 	// budget bounds how long unreachable servers can delay everything else.
 	budget  = 30 * time.Second
 	maxSize = 32 << 20
+
+	maxRedirects = 10
 )
 
 // Client downloads files and caches them for the refresh interval.
@@ -34,6 +37,19 @@ type Client struct {
 type entry struct {
 	data    []byte
 	fetched time.Time
+}
+
+// Request describes a download.
+type Request struct {
+	// URL and the values of Headers may contain references for secretfile.Expand.
+	// Without Headers, the URL is used as it is, together with the configured
+	// credentials.
+	URL     string
+	Headers map[string]string
+	// Convert checks and changes the content. If it fails, the download failed.
+	Convert func([]byte) ([]byte, error)
+	// Immutable content is downloaded only once.
+	Immutable bool
 }
 
 // Result of a single download. Data can be set together with Err, if an
@@ -52,13 +68,38 @@ func New(cfg config.Downloads) *Client {
 
 	return &Client{
 		cfg:   cfg,
-		http:  &http.Client{Timeout: cfg.Timeout.Duration, Transport: transport},
+		http:  &http.Client{Timeout: cfg.Timeout.Duration, Transport: transport, CheckRedirect: checkRedirect},
 		cache: map[string]entry{},
 	}
 }
 
-// FetchAll returns the content of all URLs and forgets those not asked for.
-func (c *Client) FetchAll(ctx context.Context, urls map[string]bool) map[string]Result {
+// checkRedirect removes the headers of a Request as soon as a redirect led to
+// another host or to clear text. The standard library only does that for
+// well-known headers and other hosts.
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxRedirects {
+		return errors.New("too many redirects")
+	}
+
+	first := via[0]
+	leaves := func(r *http.Request) bool {
+		return r.URL.Host != first.URL.Host || (first.URL.Scheme != r.URL.Scheme && r.URL.Scheme != "https")
+	}
+
+	if leaves(req) || slices.ContainsFunc(via, leaves) {
+		for name := range first.Header {
+			if name != "Accept" {
+				req.Header.Del(name)
+			}
+		}
+	}
+
+	return nil
+}
+
+// FetchAll returns the results of all requests under the same keys and forgets
+// earlier downloads whose key is missing.
+func (c *Client) FetchAll(ctx context.Context, requests map[string]Request) map[string]Result {
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 
@@ -68,21 +109,23 @@ func (c *Client) FetchAll(ctx context.Context, urls map[string]bool) map[string]
 		slots = make(chan struct{}, parallel)
 	)
 
-	results := make(map[string]Result, len(urls))
-	cache := make(map[string]entry, len(urls))
+	results := make(map[string]Result, len(requests))
+	cache := make(map[string]entry, len(requests))
 
-	// The random order of the map lets every URL have a turn, even if some
+	// The random order of the map lets every request have a turn, even if some
 	// always use up the budget.
-	for u := range urls {
-		cached, ok := c.cache[u]
+	for key, req := range requests {
+		cached, ok := c.cache[key]
 		if ok {
-			cache[u] = cached
+			mu.Lock()
+			cache[key] = cached
+			mu.Unlock()
 		}
 
 		refresh := c.cfg.RefreshInterval.Duration
-		if ok && (refresh == 0 || time.Since(cached.fetched) < refresh) {
+		if ok && (req.Immutable || refresh == 0 || time.Since(cached.fetched) < refresh) {
 			mu.Lock()
-			results[u] = Result{Data: cached.data}
+			results[key] = Result{Data: cached.data}
 			mu.Unlock()
 
 			continue
@@ -92,18 +135,18 @@ func (c *Client) FetchAll(ctx context.Context, urls map[string]bool) map[string]
 			slots <- struct{}{}
 			defer func() { <-slots }()
 
-			data, err := c.fetch(ctx, u)
+			data, err := c.fetch(ctx, req)
 
 			mu.Lock()
 			defer mu.Unlock()
 
 			if err != nil {
-				results[u] = Result{Data: cached.data, Err: err}
+				results[key] = Result{Data: cached.data, Err: err}
 				return
 			}
 
-			results[u] = Result{Data: data}
-			cache[u] = entry{data: data, fetched: time.Now()}
+			results[key] = Result{Data: data}
+			cache[key] = entry{data: data, fetched: time.Now()}
 		})
 	}
 
@@ -115,13 +158,30 @@ func (c *Client) FetchAll(ctx context.Context, urls map[string]bool) map[string]
 }
 
 // fetch never includes the URL in an error, because it can contain credentials.
-func (c *Client) fetch(ctx context.Context, rawURL string) ([]byte, error) {
+func (c *Client) fetch(ctx context.Context, r Request) ([]byte, error) {
+	rawURL := r.URL
+
+	if r.Headers != nil {
+		var err error
+		if rawURL, err = secretfile.Expand(rawURL); err != nil {
+			return nil, err
+		}
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(rawURL), http.NoBody)
 	if err != nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") {
 		return nil, errors.New("not a valid http or https URL")
 	}
 
-	if req.URL.User == nil {
+	for name, value := range r.Headers {
+		if value, err = secretfile.Expand(value); err != nil {
+			return nil, err
+		}
+
+		req.Header.Set(name, value)
+	}
+
+	if r.Headers == nil && req.URL.User == nil {
 		username, err := secretfile.Lookup(c.cfg.UsernameFile, "URL_USERNAME")
 		if err != nil {
 			return nil, err
@@ -159,6 +219,10 @@ func (c *Client) fetch(ctx context.Context, rawURL string) ([]byte, error) {
 
 	if len(data) > maxSize {
 		return nil, fmt.Errorf("download: larger than %d bytes", maxSize)
+	}
+
+	if r.Convert != nil {
+		return r.Convert(data)
 	}
 
 	return data, nil

@@ -83,7 +83,9 @@ func NewClient(cfg *config.Grafana) (*Client, error) {
 
 	baseURL := strings.TrimRight(cfg.URL, "/")
 
-	dyn, err := dynamic.NewForConfigAndClient(&rest.Config{Host: baseURL}, httpClient)
+	// The default rate limit is meant for the Kubernetes API and would make
+	// hundreds of dashboards take minutes.
+	dyn, err := dynamic.NewForConfigAndClient(&rest.Config{Host: baseURL, QPS: -1}, httpClient)
 	if err != nil {
 		return nil, fmt.Errorf("create Grafana client: %w", err)
 	}

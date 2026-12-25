@@ -79,6 +79,16 @@ var fileTypes = map[Type]fileDefaults{
 	},
 }
 
+// Target is where dashboards go.
+type Target string
+
+const (
+	// TargetAPI sends dashboards to the API of Grafana, which has to be 13.4 or later.
+	TargetAPI Target = "api"
+	// TargetFiles writes dashboards to files for a dashboard provider.
+	TargetFiles Target = "files"
+)
+
 // Method is how changes in Kubernetes are detected.
 type Method string
 
@@ -94,12 +104,19 @@ const (
 	ResourceConfigMap Resource = "configmap"
 	ResourceSecret    Resource = "secret"
 	ResourceBoth      Resource = "both"
+	// ResourceNone is for provisioners that only download dashboards. They
+	// don't need access to the Kubernetes API.
+	ResourceNone Resource = "none"
 )
 
 // Kinds returns the single kinds a Resource stands for.
 func (r Resource) Kinds() []Resource {
-	if r == ResourceBoth {
+	switch r {
+	case ResourceBoth:
 		return []Resource{ResourceConfigMap, ResourceSecret}
+	case ResourceNone:
+		return nil
+	case ResourceConfigMap, ResourceSecret:
 	}
 
 	return []Resource{r}
@@ -143,8 +160,9 @@ type Sync struct {
 	MaxDelay metav1.Duration `json:"maxDelay"`
 }
 
-// Downloads configures the handling of "*.url" keys.
+// Downloads configures the handling of "*.url" keys and of Provisioner.Dashboards.
 type Downloads struct {
+	// Enabled, UsernameFile and PasswordFile are only for "*.url" keys.
 	Enabled            *bool            `json:"enabled"`
 	Timeout            metav1.Duration  `json:"timeout"`
 	RefreshInterval    *metav1.Duration `json:"refreshInterval"`
@@ -165,18 +183,27 @@ type Provisioner struct {
 	Method        Method          `json:"method"`
 	PollInterval  metav1.Duration `json:"pollInterval"`
 
-	// Settings of provisioners that write files.
-	Folder             string   `json:"folder"`
-	AdditionalFolders  []string `json:"additionalFolders"`
-	FolderAnnotation   string   `json:"folderAnnotation"`
-	FolderPerNamespace bool     `json:"folderPerNamespace"`
-	UniqueFilenames    bool     `json:"uniqueFilenames"`
-	FileMode           string   `json:"fileMode"`
-	Script             string   `json:"script"`
-	Reload             Reload   `json:"reload"`
+	// Target is only for dashboards. All other types have only one.
+	Target Target `json:"target"`
 
-	// Settings of provisioners that apply manifests.
-	Resources      []GroupKind      `json:"resources"`
+	// Folder is a folder on disk, or in Grafana for TargetAPI.
+	Folder             string `json:"folder"`
+	FolderAnnotation   string `json:"folderAnnotation"`
+	FolderPerNamespace bool   `json:"folderPerNamespace"`
+
+	// Settings of provisioners that write files.
+	AdditionalFolders []string `json:"additionalFolders"`
+	UniqueFilenames   bool     `json:"uniqueFilenames"`
+	FileMode          string   `json:"fileMode"`
+	Script            string   `json:"script"`
+	Reload            Reload   `json:"reload"`
+
+	// Dashboards are only for TypeDashboards and downloaded in addition to what the resources contain.
+	Dashboards []Dashboard `json:"dashboards"`
+
+	Resources []GroupKind `json:"resources"`
+
+	// Settings of provisioners that use the API.
 	Prune          *bool            `json:"prune"`
 	ResyncInterval *metav1.Duration `json:"resyncInterval"`
 }
@@ -190,6 +217,38 @@ type Reload struct {
 	Path    string `json:"path"`
 }
 
+// Dashboard is a dashboard to download from grafana.com or any other URL.
+type Dashboard struct {
+	// Path of the file, relative to the folder of the provisioner or absolute.
+	// With TargetAPI, only the folder in it matters.
+	Path       string      `json:"path"`
+	GrafanaCom *GrafanaCom `json:"grafanaCom"`
+	// URL and the values of Headers can contain $__file{path} and $__env{name}.
+	URL     string   `json:"url"`
+	Headers []Header `json:"headers"`
+	// Base64 means that the response is encoded.
+	Base64 bool `json:"base64"`
+
+	// Title replaces the title of the dashboard.
+	Title string `json:"title"`
+	// Datasource replaces all data sources that are given by name.
+	Datasource string `json:"datasource"`
+	// Inputs are the values of placeholders such as ${DS_PROMETHEUS}.
+	Inputs map[string]string `json:"inputs"`
+}
+
+// GrafanaCom identifies a dashboard on grafana.com.
+type GrafanaCom struct {
+	ID       int `json:"id"`
+	Revision int `json:"revision"`
+}
+
+// Header is an HTTP request header.
+type Header struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
 // GroupKind is a kind of Grafana API object a provisioner may manage.
 type GroupKind struct {
 	Group string `json:"group"`
@@ -199,7 +258,7 @@ type GroupKind struct {
 // WritesFiles reports whether the provisioner writes files instead of calling the API.
 func (p *Provisioner) WritesFiles() bool {
 	_, ok := fileTypes[p.Type]
-	return ok
+	return ok && p.Target != TargetAPI
 }
 
 // Mode returns the parsed FileMode.
@@ -281,8 +340,15 @@ func (p *Provisioner) setDefaults(podNamespace string) {
 		p.Namespaces = []string{podNamespace}
 	}
 
-	if defaults, ok := fileTypes[p.Type]; ok {
-		setDefault(&p.LabelSelector, defaults.label)
+	if p.Type == TypeDashboards {
+		setDefault(&p.Target, TargetAPI)
+		setDefault(&p.FolderAnnotation, DefaultFolderAnnotation)
+	}
+
+	defaults := fileTypes[p.Type]
+	setDefault(&p.LabelSelector, defaults.label)
+
+	if p.WritesFiles() {
 		setDefault(&p.Folder, defaults.folder)
 		setDefault(&p.Reload.Path, defaults.reloadPath)
 		setDefault(&p.Resource, ResourceBoth)
@@ -394,8 +460,12 @@ func (p *Provisioner) validate() []error {
 		errs = append(errs, fmt.Errorf("invalid labelSelector: %w", err))
 	}
 
-	if !slices.Contains([]Resource{ResourceConfigMap, ResourceSecret, ResourceBoth}, p.Resource) {
-		errs = append(errs, fmt.Errorf("unknown resource %q, expected configmap, secret or both", p.Resource))
+	if !slices.Contains([]Resource{ResourceConfigMap, ResourceSecret, ResourceBoth, ResourceNone}, p.Resource) {
+		errs = append(errs, fmt.Errorf("unknown resource %q, expected configmap, secret, both or none", p.Resource))
+	}
+
+	if p.Resource == ResourceNone && len(p.Dashboards) == 0 {
+		errs = append(errs, errors.New("resource none needs a list of dashboards"))
 	}
 
 	if p.Method != MethodWatch && p.Method != MethodPoll {
@@ -406,7 +476,7 @@ func (p *Provisioner) validate() []error {
 		errs = append(errs, errors.New("pollInterval must be at least 1s"))
 	}
 
-	if len(p.Namespaces) == 0 {
+	if len(p.Namespaces) == 0 && p.Resource != ResourceNone {
 		errs = append(errs, errors.New("namespaces is empty and the namespace of the pod is unknown"))
 	}
 
@@ -424,8 +494,22 @@ func (p *Provisioner) validate() []error {
 		}
 	}
 
+	if (p.Type == TypeDashboards) != (p.Target != "") || (p.Target != "" && p.Target != TargetAPI && p.Target != TargetFiles) {
+		errs = append(errs, fmt.Errorf("target %q is not supported for type %s", p.Target, p.Type))
+	}
+
+	if len(p.Dashboards) > 0 {
+		errs = append(errs, p.validateDashboards()...)
+	}
+
 	if p.WritesFiles() {
 		return append(errs, p.validateFiles()...)
+	}
+
+	errs = append(errs, p.validateAPI()...)
+
+	if p.Type == TypeDashboards {
+		return errs
 	}
 
 	return append(errs, p.validateManifests()...)
@@ -459,6 +543,63 @@ func (p *Provisioner) validateFiles() []error {
 	return errs
 }
 
+func (p *Provisioner) validateDashboards() []error {
+	if p.Type != TypeDashboards {
+		return []error{fmt.Errorf("dashboards are not supported for type %s", p.Type)}
+	}
+
+	var errs []error
+
+	paths := map[string]bool{}
+
+	for i := range p.Dashboards {
+		d := &p.Dashboards[i]
+
+		path := d.Path
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(p.Folder, path)
+		}
+
+		if path = filepath.Clean(path); paths[path] {
+			errs = append(errs, fmt.Errorf("dashboards[%d]: path %q is used twice", i, d.Path))
+		}
+
+		paths[path] = true
+
+		if err := d.validate(); err != nil {
+			errs = append(errs, fmt.Errorf("dashboards[%d] (%s): %w", i, d.Path, err))
+		}
+	}
+
+	return errs
+}
+
+func (d *Dashboard) validate() error {
+	var errs []error
+
+	if filepath.Ext(d.Path) != ".json" {
+		// Grafana ignores other files.
+		errs = append(errs, errors.New("path must end in .json"))
+	}
+
+	switch {
+	case (d.GrafanaCom == nil) == (d.URL == ""):
+		errs = append(errs, errors.New("exactly one of grafanaCom and url is required"))
+	case d.GrafanaCom != nil && (d.GrafanaCom.ID <= 0 || d.GrafanaCom.Revision <= 0):
+		errs = append(errs, errors.New("grafanaCom needs an id and a revision"))
+	case d.GrafanaCom != nil && len(d.Headers) > 0:
+		errs = append(errs, errors.New("headers are only supported together with url"))
+	}
+
+	for _, h := range d.Headers {
+		if h.Name == "" || strings.ContainsAny(h.Name, ": ") {
+			errs = append(errs, fmt.Errorf("invalid header name %q", h.Name))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
 func (p *Provisioner) validateManifests() []error {
 	var errs []error
 
@@ -472,13 +613,27 @@ func (p *Provisioner) validateManifests() []error {
 		}
 	}
 
+	if p.Folder != "" || p.FolderAnnotation != "" || p.FolderPerNamespace {
+		errs = append(errs, fmt.Errorf("folder settings are not supported for type %s", p.Type))
+	}
+
+	return errs
+}
+
+// validateAPI checks what all provisioners that use the API have in common.
+func (p *Provisioner) validateAPI() []error {
+	var errs []error
+
 	if p.ResyncInterval.Duration < 0 {
 		errs = append(errs, errors.New("resyncInterval must not be negative"))
 	}
 
-	if p.Folder != "" || len(p.AdditionalFolders) > 0 || p.FolderAnnotation != "" || p.FolderPerNamespace ||
-		p.UniqueFilenames || p.FileMode != "" || p.Script != "" || p.Reload != (Reload{}) {
-		errs = append(errs, fmt.Errorf("file settings are not supported for type %s", p.Type))
+	if len(p.AdditionalFolders) > 0 || p.UniqueFilenames || p.FileMode != "" || p.Script != "" || p.Reload != (Reload{}) {
+		errs = append(errs, errors.New("file settings are only supported for provisioners that write files"))
+	}
+
+	if p.Type == TypeDashboards && len(p.Resources) > 0 {
+		errs = append(errs, fmt.Errorf("resources are not supported for type %s", p.Type))
 	}
 
 	return errs

@@ -6,7 +6,9 @@ repositories and folders. It needs no custom resource definitions.
 
 It is meant to replace [k8s-sidecar](https://github.com/kiwigrid/k8s-sidecar) in the
 [Grafana Helm chart](https://github.com/grafana-community/helm-charts/tree/main/charts/grafana), where every kind of
-provisioning needs its own container.
+provisioning needs its own container, and the init container that downloads dashboards.
+
+It needs Grafana 13.4 or later.
 
 ## How it works
 
@@ -15,6 +17,9 @@ provisioning needs its own container.
    disk. Files are replaced atomically and only if their content differs.
 3. Then it asks Grafana to reload, once per provisioner with changed files. A failed reload is repeated until it
    succeeds.
+
+Dashboards, Git Sync repositories and other API objects are not written to disk. The sidecar sends those that changed to
+the API of Grafana instead of a reload.
 
 At startup nothing is written before all resources of a provisioner are known, so any number of resources leads to a
 single reload.
@@ -72,7 +77,7 @@ Settings of every provisioner:
 | `type`          | required                      | See below.                                                                      |
 | `name`          | the type                      | Unique name for logs and metrics.                                               |
 | `labelSelector` | depends on the type           | Any Kubernetes label selector, such as `grafana_dashboard` or `team in (a, b)`. |
-| `resource`      | `both`                        | `configmap`, `secret` or `both`. `secret` for repositories.                     |
+| `resource`      | `both`                        | `configmap`, `secret` or `both`. `secret` for repositories. Dashboards also allow `none`. |
 | `namespaces`    | the namespace of the pod      | List of namespaces, or `[ALL]`.                                                 |
 | `names`         | `[]`                          | Read only these resources, given as `[[namespace/]kind/]name`. Replaces the label selector. |
 | `method`        | `watch`                       | `poll` lists the resources periodically instead.                                |
@@ -87,7 +92,7 @@ Settings of every provisioner:
 | `access-control` | `grafana_access_control` | `/etc/grafana/provisioning/access-control` |
 | `notifiers`      | `grafana_notifier`       | `/etc/grafana/provisioning/notifiers`      |
 | `alerting`       | `grafana_alert`          | `/etc/grafana/provisioning/alerting`       |
-| `dashboards`     | `grafana_dashboard`      | `/tmp/dashboards`                          |
+| `dashboards` with `target: files` | `grafana_dashboard` | `/tmp/dashboards`              |
 
 `access-control` needs Grafana Enterprise, and `notifiers` needs a Grafana version that still has legacy alerting.
 
@@ -105,6 +110,71 @@ Settings of every provisioner:
 | `reload.path`        | depends on the type            | Path of the reload endpoint.                                           |
 
 If several resources provide the same file, the oldest resource wins and a warning is logged.
+
+### Dashboards
+
+The `dashboards` provisioner sends dashboards to the API of Grafana. This needs no shared volume, no dashboard provider
+and no reload. Keys of ConfigMaps and Secrets that end in `.json` contain either the classic JSON of a dashboard, or an
+object of the API `dashboard.grafana.app`, which is what Grafana exports for dashboards with the V2 schema.
+
+```yaml
+provisioners:
+  - type: dashboards
+    folder: Kubernetes
+    folderAnnotation: grafana_folder
+```
+
+| Setting              | Default                        | Description                                                            |
+|----------------------|--------------------------------|------------------------------------------------------------------------|
+| `target`             | `api`                          | `files` writes files instead, see below.                               |
+| `folder`             |                                | Folder in Grafana, such as `Team/Service`. The default is the top level. |
+| `folderAnnotation`   | `k8s-sidecar-target-directory` | Annotation of a resource with another folder, relative to `folder`, or from the top level if it starts with `/`. |
+| `folderPerNamespace` | `false`                        | Put dashboards into a subfolder named after the namespace.             |
+| `prune`              | `true`                         | Delete dashboards whose source was removed.                            |
+| `resyncInterval`     | `10m`                          | How often to look for dashboards that somebody else changed or deleted. |
+
+- Folders are found by their titles and created if they are missing. They are never deleted.
+- A dashboard without a `uid` gets one that depends on where it comes from.
+- Grafana shows the dashboards as provisioned and rejects changes in the UI.
+- If a dashboard becomes invalid or can't be downloaded, the last version stays in Grafana.
+- Dashboards appear shortly after Grafana has started, because the API has to be up.
+
+With `target: files`, the dashboards are [written to files](#provisioners-that-write-files) as with k8s-sidecar. Grafana
+then needs a dashboard provider for the folder. Use this for the settings of a provider, such as `allowUiUpdates`.
+
+#### Dashboards from grafana.com and other URLs
+
+The provisioner can also download dashboards that are listed in the configuration:
+
+```yaml
+provisioners:
+  - type: dashboards
+    dashboards:
+      - path: Kubernetes/node-exporter.json   # Goes to the folder "Kubernetes".
+        grafanaCom: {id: 1860, revision: 37}
+        inputs: {DS_PROMETHEUS: prometheus}
+      - path: private.json
+        url: https://gitlab.example.com/api/v4/projects/1/repository/files/dashboard.json/raw
+        headers:
+          - name: PRIVATE-TOKEN
+            value: $__file{/etc/secrets/gitlab-token}
+```
+
+| Setting      | Description                                                                                            |
+|--------------|--------------------------------------------------------------------------------------------------------|
+| `path`       | Folder and a unique name, relative to `folder` or absolute. With `target: files`, this is the file.   |
+| `grafanaCom` | `id` and `revision` of a dashboard on grafana.com. It is downloaded once per start of the sidecar.     |
+| `url`        | Any other URL. It is downloaded again after `downloads.refreshInterval`.                               |
+| `headers`    | Request headers. They are not sent to another host after a redirect.                                   |
+| `base64`     | `true` if the response is encoded with base64.                                                         |
+| `title`      | New title of the dashboard.                                                                            |
+| `datasource` | Replaces every data source that is given by name, but not those given by type and UID.                 |
+| `inputs`     | Values for placeholders such as `${DS_PROMETHEUS}` or `$DS_PROMETHEUS`.                                |
+
+`url` and `headers` can contain `$__file{<path>}` and `$__env{<name>}`, as in the configuration of Grafana. If a download
+fails or doesn't return a dashboard, the last version is kept and the download is repeated.
+
+With `resource: none`, the provisioner doesn't read ConfigMaps and Secrets and needs no access to the Kubernetes API.
 
 ### Provisioners that apply manifests
 
@@ -249,8 +319,11 @@ allow_assign_grafana_admin = true
 
 ### Downloads
 
+This is about ConfigMaps and Secrets. For dashboards in the configuration, see
+[above](#dashboards-from-grafanacom-and-other-urls).
+
 The content of a key that ends in `.url` is a URL. The sidecar downloads it and drops the suffix from the file name. If
-a download fails, the existing file is kept. Basic authentication uses the user info of the URL, or else `URL_USERNAME`
+a download fails, the existing file or dashboard is kept. Basic authentication uses the user info of the URL, or else `URL_USERNAME`
 and `URL_PASSWORD` or the configured files. These credentials are sent to every URL found in a resource. The Grafana
 credentials are never sent.
 
@@ -278,6 +351,9 @@ permissions can be limited with `resourceNames`; together with `method: poll`, `
 
 ## Coming from k8s-sidecar
 
+Dashboards go to the API by default, so the shared volume and the dashboard provider for them can be removed. Grafana
+deletes the dashboards of a removed provider when it starts, and the sidecar then creates them again with the same UID.
+
 | k8s-sidecar                                | grafana-sidecar                                                |
 |--------------------------------------------|----------------------------------------------------------------|
 | `LABEL`, `LABEL_VALUE`                     | `labelSelector`                                                |
@@ -302,9 +378,31 @@ Different on purpose:
 Grafana itself keeps a data source or an alerting resource when its file disappears. Use `prune: true` or
 `deleteDatasources` in the data source file and the `delete...` lists of alerting files to remove them.
 
+### The dashboard download script of the Helm chart
+
+The list `dashboards` of the provisioner replaces the init container `download-dashboards`:
+
+| Helm chart                                     | grafana-sidecar                                                             |
+|------------------------------------------------|-----------------------------------------------------------------------------|
+| Dashboard provider                             | `path` or `folder`. No provider is needed.                                  |
+| `gnetId`, `revision`                           | `grafanaCom`. The revision is required, the chart uses 1 by default.        |
+| `url`, `title`, `b64content`                   | `url`, `title`, `base64`                                                    |
+| `datasource` with a string, or with a list     | `datasource`, or `inputs`                                                   |
+| `token`, `bearerToken`, `basic`, `gitlabToken`, `acceptHeader` | `headers`                                                   |
+| `curlOptions`                                  | `headers` and `downloads.timeout`                                           |
+
+- The chart calls `curl` with `-k` by default. The sidecar verifies certificates unless `downloads.insecureSkipVerify` is
+  set.
+- A failed download doesn't keep Grafana from starting.
+- `title` changes only the title of the dashboard, not of panels that happen to have the same indentation.
+
 ## Development
 
 ```sh
 make lint test
 make e2e   # Needs Docker. Runs the image against a Kubernetes API server and Grafana.
 ```
+
+## License
+
+[MIT](LICENSE)

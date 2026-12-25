@@ -41,8 +41,20 @@ metadata:
   namespace: default
   labels:
     grafana_dashboard: "1"
+  annotations:
+    k8s-sidecar-target-directory: Team/Sub
 data:
   one.json: '{"uid": "one", "title": "One", "schemaVersion": 41}'
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: file
+  namespace: default
+  labels:
+    grafana_dashboard_file: "1"
+data:
+  file.json: '{"uid": "file", "title": "File", "schemaVersion": 41}'
 ---
 apiVersion: v1
 kind: ConfigMap

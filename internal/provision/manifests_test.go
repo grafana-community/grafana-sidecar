@@ -37,7 +37,9 @@ func (f *fakeAPI) PreferredVersion(context.Context, string) (string, error) { re
 func (f *fakeAPI) Dynamic() dynamic.Interface                               { return f.client }
 
 func (f *fakeAPI) ResourceName(_ context.Context, _, _, kind string) (string, error) {
-	return map[string]string{"Repository": "repositories", "Connection": "connections"}[kind], nil
+	return map[string]string{
+		"Repository": "repositories", "Connection": "connections", "Dashboard": "dashboards", "Folder": "folders",
+	}[kind], nil
 }
 
 func newManifests(t *testing.T, existing ...runtime.Object) (*Manifests, *fake.FakeDynamicClient) {

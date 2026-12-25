@@ -13,11 +13,13 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"slices"
 	"syscall"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 
 	"github.com/grafana-community/grafana-sidecar/internal/config"
@@ -103,9 +105,15 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 func newEngine(
 	cfg *config.Config, once bool, registry prometheus.Registerer, logger *slog.Logger,
 ) (*sidecar.Engine, error) {
-	kubeClient, err := kube.NewClient(cfg.Kubernetes.InsecureSkipVerify)
-	if err != nil {
-		return nil, err
+	var (
+		kubeClient kubernetes.Interface
+		err        error
+	)
+
+	if slices.ContainsFunc(cfg.Provisioners, func(p config.Provisioner) bool { return p.Resource != config.ResourceNone }) {
+		if kubeClient, err = kube.NewClient(cfg.Kubernetes.InsecureSkipVerify); err != nil {
+			return nil, err
+		}
 	}
 
 	grafanaClient, err := grafana.NewClient(&cfg.Grafana)
@@ -125,6 +133,8 @@ func newEngine(
 		case !p.WritesFiles() && once:
 			log.Info("Skipping provisioner, because it needs a running Grafana")
 			continue
+		case p.Type == config.TypeDashboards && !p.WritesFiles():
+			provisioner = provision.NewDashboards(p, cfg.Downloads, cfg.Grafana.Namespace, grafanaClient, log)
 		case !p.WritesFiles():
 			provisioner = provision.NewManifests(p, cfg.Grafana.Namespace, grafanaClient, log)
 		default:

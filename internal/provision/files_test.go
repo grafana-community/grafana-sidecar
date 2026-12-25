@@ -30,7 +30,7 @@ func (f *fakeReloader) Reload(_ context.Context, path string) error {
 func newFiles(t *testing.T, dir string, reloader Reloader, change func(*config.Provisioner)) *Files {
 	t.Helper()
 
-	cfg, err := config.Parse([]byte("provisioners: [{type: dashboards, folder: "+dir+"}]"), "default")
+	cfg, err := config.Parse([]byte("provisioners: [{type: dashboards, target: files, folder: "+dir+"}]"), "default")
 	require.NoError(t, err)
 
 	p := &cfg.Provisioners[0]

@@ -39,7 +39,8 @@ type Files struct {
 	grafana   Reloader
 	logger    *slog.Logger
 
-	hasURLs       bool
+	dashboards    map[string]download.Request
+	refresh       bool
 	scriptPending bool
 	skipReload    bool
 }
@@ -59,6 +60,19 @@ func NewFiles(
 		return nil, err
 	}
 
+	dashboards := make(map[string]download.Request, len(cfg.Dashboards))
+
+	for i := range cfg.Dashboards {
+		d := &cfg.Dashboards[i]
+
+		path, err := target.Resolve(filepath.Dir(d.Path), filepath.Base(d.Path))
+		if err != nil {
+			return nil, fmt.Errorf("dashboard %s: %w", d.Path, err)
+		}
+
+		dashboards[path] = dashboardRequest(d)
+	}
+
 	return &Files{
 		cfg:       cfg,
 		downloads: downloads,
@@ -66,6 +80,8 @@ func NewFiles(
 		client:    download.New(downloads),
 		grafana:   grafana,
 		logger:    logger,
+
+		dashboards: dashboards,
 		// If there is a state already, Grafana may have started with it, so
 		// changes since then need a reload even if this is the first sync.
 		skipReload: grafana == nil || !*cfg.Reload.Enabled || (!*cfg.Reload.Initial && target.Fresh()),
@@ -73,41 +89,44 @@ func NewFiles(
 }
 
 type file struct {
-	path  string
-	data  []byte
-	url   string
-	owner *kube.Object
-	key   string
+	path string
+	data []byte
+	// download is the key of the download that provides the data, if any.
+	download string
+	request  download.Request
+	// origin describes for logs and errors where the file comes from.
+	origin string
 }
 
 // Stage writes all files. It is idempotent.
 func (f *Files) Stage(ctx context.Context, objects []kube.Object) error {
 	wanted := f.collect(objects)
 
-	urls := map[string]bool{}
+	requests := map[string]download.Request{}
+	f.refresh = false
 
 	for _, w := range wanted {
-		if w.url != "" {
-			urls[w.url] = true
+		if w.download != "" {
+			requests[w.download] = w.request
+			f.refresh = f.refresh || !w.request.Immutable
 		}
 	}
 
-	f.hasURLs = len(urls) > 0
-	downloaded := f.client.FetchAll(ctx, urls)
+	downloaded := f.client.FetchAll(ctx, requests)
 
 	desired, keep := make(map[string][]byte, len(wanted)), map[string]bool{}
 
 	var errs []error
 
 	for path, w := range wanted {
-		if w.url == "" {
+		if w.download == "" {
 			desired[path] = w.data
 			continue
 		}
 
-		result := downloaded[w.url]
+		result := downloaded[w.download]
 		if result.Err != nil {
-			errs = append(errs, fmt.Errorf("key %s of %s: %w", w.key, w.owner, result.Err))
+			errs = append(errs, fmt.Errorf("%s: %w", w.origin, result.Err))
 		}
 
 		if result.Data == nil {
@@ -140,18 +159,24 @@ func (f *Files) Stage(ctx context.Context, objects []kube.Object) error {
 	return nil
 }
 
-// collect maps every path to the oldest object that provides it.
+// collect maps every path to what provides it: a dashboard of the configuration
+// or else the oldest object.
 func (f *Files) collect(objects []kube.Object) map[string]file {
 	wanted := map[string]file{}
 
+	for path, req := range f.dashboards {
+		wanted[path] = file{path: path, download: "dashboard " + path, request: req, origin: "dashboard " + path}
+	}
+
 	add := func(obj *kube.Object, key string, data []byte) {
-		w := file{data: data, owner: obj, key: key}
+		w := file{data: data, origin: fmt.Sprintf("key %s of %s", key, obj)}
 		filename := key
 
 		if name, ok := strings.CutSuffix(key, urlSuffix); ok && *f.downloads.Enabled {
-			w.url, w.data, filename = string(data), nil, name
+			w.request.URL, w.data, filename = string(data), nil, name
+			w.download = "url " + w.request.URL
 
-			if strings.TrimSpace(w.url) == "" {
+			if strings.TrimSpace(w.request.URL) == "" {
 				f.logger.Error("Skipping key without a URL", "resource", obj.String(), "key", key)
 				return
 			}
@@ -168,8 +193,8 @@ func (f *Files) collect(objects []kube.Object) map[string]file {
 		}
 
 		if other, ok := wanted[w.path]; ok {
-			f.logger.Warn("Several resources provide the same file, using the oldest one",
-				"path", w.path, "used", other.owner.String(), "ignored", obj.String())
+			f.logger.Warn("The same file is provided more than once",
+				"path", w.path, "used", other.origin, "ignored", w.origin)
 
 			return
 		}
@@ -258,7 +283,7 @@ func (f *Files) runScript(ctx context.Context) error {
 
 // Resync returns how often Stage and Publish should run without a change.
 func (f *Files) Resync() time.Duration {
-	if !f.hasURLs {
+	if !f.refresh {
 		return 0
 	}
 
