@@ -421,6 +421,8 @@ place, and `reload.initial: false` avoids a needless reload.
   only watches the metadata of ConfigMaps and Secrets, and reads their content one by one when they change. With 500
   dashboards of 40 KB each, it needs less than 50 MB. Downloaded dashboards and manifests are kept in memory.
 - `/readyz` and `/healthz` succeed after the first sync to disk. They don't depend on Grafana.
+  If a native sidecar restarts while it can't read from Kubernetes, `/readyz` keeps failing. Its startup probe makes the
+  whole pod not ready then, so Grafana gets no traffic from its Service although it still runs.
 - `/livez` succeeds while the process runs. Use this one for liveness probes.
 - `/metrics` has Prometheus metrics with the prefix `grafana_sidecar_`.
 
