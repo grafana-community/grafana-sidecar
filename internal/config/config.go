@@ -214,7 +214,6 @@ type Provisioner struct {
 	AdditionalFolders []string `json:"additionalFolders"`
 	UniqueFilenames   bool     `json:"uniqueFilenames"`
 	FileMode          string   `json:"fileMode"`
-	Script            string   `json:"script"`
 	Reload            Reload   `json:"reload"`
 
 	// Dashboards are only for TypeDashboards and downloaded in addition to what the resources contain.
@@ -572,10 +571,6 @@ func (p *Provisioner) validateFiles() []error {
 		errs = append(errs, err)
 	}
 
-	if p.Script != "" && !filepath.IsAbs(p.Script) {
-		errs = append(errs, fmt.Errorf("script %q must be an absolute path", p.Script))
-	}
-
 	if !strings.HasPrefix(p.Reload.Path, "/") {
 		errs = append(errs, fmt.Errorf("reload.path %q must start with /", p.Reload.Path))
 	}
@@ -680,7 +675,7 @@ func (p *Provisioner) validateAPI() []error {
 		errs = append(errs, errors.New("resyncInterval must not be negative"))
 	}
 
-	if len(p.AdditionalFolders) > 0 || p.UniqueFilenames || p.FileMode != "" || p.Script != "" || p.Reload != (Reload{}) {
+	if len(p.AdditionalFolders) > 0 || p.UniqueFilenames || p.FileMode != "" || p.Reload != (Reload{}) {
 		errs = append(errs, errors.New("file settings are only supported for provisioners that write files"))
 	}
 

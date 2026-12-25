@@ -1,6 +1,8 @@
 package e2e
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -34,6 +36,28 @@ func configMap(name, label, key, content string) *corev1.ConfigMap {
 		Name: name, Labels: map[string]string{label: "1"},
 		Data: map[string]string{key: content},
 	}
+}
+
+// compressed gzips the content of a ConfigMap.
+func compressed(t *testing.T, cm *corev1.ConfigMap) *corev1.ConfigMap {
+	t.Helper()
+
+	cm.BinaryData = map[string][]byte{}
+
+	for key, content := range cm.Data {
+		var out bytes.Buffer
+
+		writer := gzip.NewWriter(&out)
+		_, err := writer.Write([]byte(content))
+		require.NoError(t, err)
+		require.NoError(t, writer.Close())
+
+		cm.BinaryData[key+".gz"] = out.Bytes()
+	}
+
+	cm.Data = nil
+
+	return cm
 }
 
 func secret(name, label, key, content string) *corev1.Secret {
@@ -74,6 +98,7 @@ func createObjects(t *testing.T, client kubernetes.Interface) {
 			"panels": [{"id": 1, "type": "graph", "title": "Panel", "datasource": null}]}`),
 		configMap("name", "grafana_dashboard", "name.json", `{"uid": "name", "title": "Name", "schemaVersion": 41,
 			"panels": [{"id": 1, "type": "timeseries", "title": "Panel", "datasource": "E2E"}]}`),
+		compressed(t, configMap("gz", "grafana_dashboard", "gz.json", dashboard("gz"))),
 		configMap("file", "grafana_dashboard_file", "file.json", dashboard("file")),
 		configMap("org", "grafana_dashboard_org", "org.json", dashboard("org")),
 		configMap("contact-point", "grafana_alert", "contact-point.yaml", readFile(t, "contact-point.yaml")),
@@ -159,6 +184,7 @@ func TestSidecar(t *testing.T) {
 	t.Run("dashboards", func(t *testing.T) {
 		p.eventually(t, "/api/dashboards/uid/api", `"folderTitle":"Sub"`)
 		p.eventually(t, "/api/dashboards/uid/old")
+		p.eventually(t, "/api/dashboards/uid/gz")
 		p.eventually(t, "/api/dashboards/uid/name", `"datasource":"E2E"`)
 		p.eventually(t, "/apis/dashboard.grafana.app/v2/namespaces/default/dashboards/v2", `"title":"V2"`)
 		p.eventually(t, "/api/dashboards/uid/download", `"title":"Downloaded"`, `"uid":"e2e"`)

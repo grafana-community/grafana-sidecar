@@ -1,6 +1,7 @@
 package provision
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -52,7 +53,9 @@ type Dashboards struct {
 	logger    *slog.Logger
 
 	configured []dashboardSource
-	wanted     map[string]*wantedDashboard
+	// wanted has the sources by the UID of the dashboard. Parsed dashboards need
+	// many times the memory, so there is only one of them at a time.
+	wanted map[string]*dashboardSource
 	// failed has the sources that could not be read.
 	failed  map[string]bool
 	refresh bool
@@ -60,17 +63,22 @@ type Dashboards struct {
 
 // dashboardSource is a file with a dashboard, or a download of one.
 type dashboardSource struct {
-	origin   string
-	folder   string
+	origin string
+	// folder is a path of titles.
+	folder string
+	// Either text or data is set. Both belong to the resource and are not copied.
+	text     string
 	data     []byte
 	download string
 	request  download.Request
 }
 
-type wantedDashboard struct {
-	manifest *unstructured.Unstructured
-	// folder is a path of titles. It is empty if the manifest decides.
-	folder string
+func (s *dashboardSource) content() ([]byte, error) {
+	if s.text != "" {
+		return []byte(s.text), nil
+	}
+
+	return decompress(s.data)
 }
 
 // NewDashboards creates a Dashboards provisioner.
@@ -125,11 +133,9 @@ func (d *Dashboards) Stage(ctx context.Context, objects []kube.Object) error {
 
 	downloaded := d.client.FetchAll(ctx, requests)
 
-	d.wanted, d.failed = make(map[string]*wantedDashboard, len(sources)), map[string]bool{}
+	d.wanted, d.failed = make(map[string]*dashboardSource, len(sources)), map[string]bool{}
 
 	var errs []error
-
-	used := map[string]string{}
 
 	for i := range sources {
 		s := &sources[i]
@@ -148,7 +154,7 @@ func (d *Dashboards) Stage(ctx context.Context, objects []kube.Object) error {
 			}
 		}
 
-		dashboard, err := parseDashboard(s)
+		manifest, err := parseDashboard(s)
 		if err != nil {
 			d.failed[s.origin] = true
 
@@ -157,15 +163,15 @@ func (d *Dashboards) Stage(ctx context.Context, objects []kube.Object) error {
 			continue
 		}
 
-		name := dashboard.manifest.GetName()
-		if other, ok := used[name]; ok {
+		name := manifest.GetName()
+		if other := d.wanted[name]; other != nil {
 			d.logger.Warn("The same dashboard is provided more than once",
-				"uid", name, "used", other, "ignored", s.origin)
+				"uid", name, "used", other.origin, "ignored", s.origin)
 
 			continue
 		}
 
-		used[name], d.wanted[name] = s.origin, dashboard
+		d.wanted[name] = s
 	}
 
 	if len(errs) > 0 {
@@ -187,29 +193,25 @@ func (d *Dashboards) collect(objects []kube.Object) []dashboardSource {
 			folder = path.Join(obj.Namespace, folder)
 		}
 
-		data := maps.Clone(obj.Binary)
-		if data == nil {
-			data = make(map[string][]byte, len(obj.Text))
-		}
+		keys := slices.AppendSeq(slices.Collect(maps.Keys(obj.Text)), maps.Keys(obj.Binary))
+		slices.Sort(keys)
 
-		for key, text := range obj.Text {
-			data[key] = []byte(text)
-		}
-
-		for _, key := range slices.Sorted(maps.Keys(data)) {
+		for _, key := range keys {
 			s := dashboardSource{
-				origin: fmt.Sprintf("key %s of %s", key, obj), folder: d.folder(folder), data: data[key],
+				origin: fmt.Sprintf("key %s of %s", key, obj), folder: d.folder(folder),
+				text: obj.Text[key], data: obj.Binary[key],
 			}
 			filename := key
 
 			if name, ok := strings.CutSuffix(key, urlSuffix); ok && *d.downloads.Enabled {
-				filename, s.data = name, nil
-				s.request.URL = string(data[key])
+				filename = name
+				s.request.URL = cmp.Or(s.text, string(s.data))
 				s.download = "url " + s.request.URL
+				s.text, s.data = "", nil
 			}
 
-			if path.Ext(filename) != dashboardExt {
-				d.logger.Warn("Skipping key, because its name doesn't end in .json", "resource", obj.String(), "key", key)
+			if path.Ext(strings.TrimSuffix(filename, gzipSuffix)) != dashboardExt {
+				d.logger.Warn("Skipping key, because its name doesn't end in .json or .json.gz", "resource", obj.String(), "key", key)
 				continue
 			}
 
@@ -222,13 +224,18 @@ func (d *Dashboards) collect(objects []kube.Object) []dashboardSource {
 
 // parseDashboard turns the JSON of a dashboard into an API object. It accepts
 // classic dashboards and objects of the dashboard API.
-func parseDashboard(s *dashboardSource) (*wantedDashboard, error) {
-	content, err := decodeDashboard(s.data)
+func parseDashboard(s *dashboardSource) (*unstructured.Unstructured, error) {
+	raw, err := s.content()
 	if err != nil {
 		return nil, err
 	}
 
-	manifest, folder := &unstructured.Unstructured{}, s.folder
+	content, err := decodeDashboard(raw)
+	if err != nil {
+		return nil, err
+	}
+
+	manifest := &unstructured.Unstructured{}
 
 	if isDashboardObject(content) {
 		source := unstructured.Unstructured{Object: content}
@@ -276,7 +283,7 @@ func parseDashboard(s *dashboardSource) (*wantedDashboard, error) {
 	annotations[managerIDAnnotation] = managedByValue
 	manifest.SetAnnotations(annotations)
 
-	return &wantedDashboard{manifest: manifest, folder: folder}, nil
+	return manifest, nil
 }
 
 func withoutGrafanaKeys(m map[string]string) map[string]string {
@@ -300,7 +307,7 @@ func (d *Dashboards) Publish(ctx context.Context) (bool, error) {
 		return false, err
 	}
 
-	items, err := listAll(ctx, client, d.manifests.selector().String())
+	items, err := listMetadata(ctx, client, d.manifests.selector().String())
 	if err != nil {
 		return false, fmt.Errorf("list dashboards: %w", err)
 	}
@@ -338,7 +345,7 @@ func (d *Dashboards) Publish(ctx context.Context) (bool, error) {
 		}
 	}
 
-	return changed, errors.Join(errs...)
+	return changed, joinErrors(errs)
 }
 
 func (d *Dashboards) applyAll(ctx context.Context, existing map[string]*unstructured.Unstructured) (bool, error) {
@@ -374,7 +381,11 @@ func (d *Dashboards) applyAll(ctx context.Context, existing map[string]*unstruct
 			}
 		}
 
-		manifest := w.manifest.DeepCopy()
+		manifest, err := parseDashboard(w)
+		if err != nil {
+			return changed, fmt.Errorf("dashboard %s: %w", name, err)
+		}
+
 		annotations := manifest.GetAnnotations()
 		annotations[folderAnnotation] = uid
 		manifest.SetAnnotations(annotations)
@@ -402,7 +413,7 @@ func (d *Dashboards) applyAll(ctx context.Context, existing map[string]*unstruct
 		}
 	}
 
-	return changed, errors.Join(errs...)
+	return changed, joinErrors(errs)
 }
 
 func (d *Dashboards) resource(ctx context.Context, kind schema.GroupVersionKind) (dynamic.ResourceInterface, error) {

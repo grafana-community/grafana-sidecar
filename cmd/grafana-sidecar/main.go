@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/KimMachineGun/automemlimit/memlimit"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"k8s.io/client-go/kubernetes"
@@ -83,6 +84,11 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		logger.Info("Configuration is valid")
 		return nil
 	}
+
+	// Checked again regularly, because Kubernetes can resize a running container.
+	// An error is logged and not fatal.
+	_, _ = memlimit.Set( //nolint:errcheck // See above.
+		memlimit.WithLogger(logger), memlimit.WithRefreshInterval(ctx, time.Minute))
 
 	logger.Info("Starting", "version", versionString(), "provisioners", len(cfg.Provisioners))
 
@@ -154,6 +160,11 @@ func newEngine(
 		if err != nil {
 			return nil, fmt.Errorf("provisioner %s: %w", p.Name, err)
 		}
+	}
+
+	// Grafana reads files itself when it starts.
+	if slices.ContainsFunc(cfg.Provisioners, func(p config.Provisioner) bool { return !p.WritesFiles() }) {
+		engine.CheckGrafana(grafanaClient.Health)
 	}
 
 	return engine, nil

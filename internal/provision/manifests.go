@@ -40,7 +40,10 @@ const (
 	// grafanaPrefix marks labels and annotations that Grafana sets itself.
 	grafanaPrefix = "grafana.app/"
 
-	listLimit = 500
+	// Grafana sends whole objects in a list, so this limits the memory.
+	listLimit = 100
+
+	maxErrors = 5
 )
 
 var (
@@ -105,6 +108,16 @@ func (m *Manifests) Stage(_ context.Context, objects []kube.Object) error { //no
 
 func (m *Manifests) add(obj *kube.Object, key string, data []byte) {
 	logger := m.logger.With("resource", obj.String(), "key", key)
+
+	data, err := decompress(data)
+	if err != nil {
+		m.complete = false
+
+		logger.Error("Skipping key", "error", err)
+
+		return
+	}
+
 	reader := utilyaml.NewYAMLReader(bufio.NewReader(bytes.NewReader(data)))
 
 	for {
@@ -228,7 +241,17 @@ func (m *Manifests) applyAll(ctx context.Context) (bool, error) {
 		}
 	}
 
-	return changed, errors.Join(errs...)
+	return changed, joinErrors(errs)
+}
+
+// joinErrors keeps the message readable if everything fails for the same reason.
+func joinErrors(errs []error) error {
+	errs = slices.DeleteFunc(errs, func(err error) bool { return err == nil })
+	if more := len(errs) - maxErrors; more > 0 {
+		errs = append(errs[:maxErrors:maxErrors], fmt.Errorf("and %d more errors", more))
+	}
+
+	return errors.Join(errs...)
 }
 
 // isFatal reports whether other requests are going to fail as well.
@@ -261,25 +284,13 @@ func (m *Manifests) apply(
 
 	existing, err := client.Get(ctx, manifest.GetName(), metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		desired, err := m.desired(manifest, nil)
-		if err != nil {
-			return false, err
+		err = m.create(ctx, client, manifest, logger)
+		if !apierrors.IsAlreadyExists(err) {
+			return err == nil, err
 		}
 
-		created, err := client.Create(ctx, desired, metav1.CreateOptions{FieldValidation: m.fieldValidation})
-		if err != nil {
-			return false, err
-		}
-
-		m.remember(desired, created)
-		logger.Info("Created object")
-
-		if ownershipOf(gvk.GroupKind()) == ownedByName && !m.owns(gvk.GroupKind(), desired) {
-			logger.Warn("This object won't be deleted together with its manifest, because its name lacks the prefix",
-				"prefix", m.namePrefix())
-		}
-
-		return true, nil
+		// The sidecar of another replica was faster.
+		existing, err = client.Get(ctx, manifest.GetName(), metav1.GetOptions{})
 	}
 
 	if err != nil {
@@ -311,6 +322,31 @@ func (m *Manifests) apply(
 	return true, nil
 }
 
+func (m *Manifests) create(
+	ctx context.Context, client dynamic.ResourceInterface, manifest *unstructured.Unstructured, logger *slog.Logger,
+) error {
+	desired, err := m.desired(manifest, nil)
+	if err != nil {
+		return err
+	}
+
+	created, err := client.Create(ctx, desired, metav1.CreateOptions{FieldValidation: m.fieldValidation})
+	if err != nil {
+		return err
+	}
+
+	m.remember(desired, created)
+	logger.Info("Created object")
+
+	kind := manifest.GroupVersionKind().GroupKind()
+	if ownershipOf(kind) == ownedByName && !m.owns(kind, desired) {
+		logger.Warn("This object won't be deleted together with its manifest, because its name lacks the prefix",
+			"prefix", m.namePrefix())
+	}
+
+	return nil
+}
+
 // upToDate reports whether existing was made from the same manifest as desired
 // by the same provisioner.
 func upToDate(existing, desired *unstructured.Unstructured) bool {
@@ -333,11 +369,11 @@ func (m *Manifests) desired(manifest, existing *unstructured.Unstructured) (*uns
 		return nil, err
 	}
 
-	rest := manifest.DeepCopy()
-	delete(rest.Object, "secure")
-	delete(rest.Object, "status")
+	rest := maps.Clone(manifest.Object)
+	delete(rest, "secure")
+	delete(rest, "status")
 
-	specSum, err := checksum(rest.Object)
+	specSum, err := checksum(rest)
 	if err != nil {
 		return nil, err
 	}
@@ -409,6 +445,22 @@ func (m *Manifests) client(ctx context.Context, kind schema.GroupKind) (dynamic.
 }
 
 func listAll(ctx context.Context, client dynamic.ResourceInterface, selector string) ([]unstructured.Unstructured, error) {
+	return list(ctx, client, selector, func(*unstructured.Unstructured) {})
+}
+
+// listMetadata drops the content of objects, which can be large.
+func listMetadata(
+	ctx context.Context, client dynamic.ResourceInterface, selector string,
+) ([]unstructured.Unstructured, error) {
+	return list(ctx, client, selector, func(item *unstructured.Unstructured) {
+		delete(item.Object, "spec")
+		delete(item.Object, "status")
+	})
+}
+
+func list(
+	ctx context.Context, client dynamic.ResourceInterface, selector string, transform func(*unstructured.Unstructured),
+) ([]unstructured.Unstructured, error) {
 	var items []unstructured.Unstructured
 
 	opts := metav1.ListOptions{LabelSelector: selector, Limit: listLimit}
@@ -417,6 +469,10 @@ func listAll(ctx context.Context, client dynamic.ResourceInterface, selector str
 		list, err := client.List(ctx, opts)
 		if err != nil {
 			return nil, err
+		}
+
+		for i := range list.Items {
+			transform(&list.Items[i])
 		}
 
 		items = append(items, list.Items...)
@@ -441,7 +497,7 @@ func (m *Manifests) prune(ctx context.Context, r config.GroupKind) (bool, error)
 		selector = m.selector().String()
 	}
 
-	items, err := listAll(ctx, client, selector)
+	items, err := listMetadata(ctx, client, selector)
 	if kind == connectionKind && apierrors.IsForbidden(err) && !m.usesConnections() {
 		// Repositories that use an access token work without this permission.
 		m.logger.Warn("Not looking for old connections, because Grafana denied listing them", "error", err)

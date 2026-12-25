@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -75,7 +76,7 @@ type pod struct {
 }
 
 func image() string {
-	return cmp.Or(os.Getenv("IMAGE"), "ghcr.io/grafana-community/grafana-sidecar:dev")
+	return cmp.Or(os.Getenv("IMAGE"), "ghcr.io/grafana-community/grafana-sidecar:dev-"+runtime.GOARCH)
 }
 
 func run(t *testing.T, image string, opts ...testcontainers.ContainerCustomizer) testcontainers.Container {
@@ -185,13 +186,16 @@ func startPod(t *testing.T) *pod {
 		testcontainers.VolumeMount("dashboards-"+suffix, dashboardsPath),
 	)
 
-	sandbox := run(t, image(), volumes, network.WithNetwork([]string{"pod"}, nw),
+	grafanaImage := cmp.Or(os.Getenv("GRAFANA_IMAGE"), "grafana/grafana:13.4.1")
+
+	// The image of the sidecar has no shell.
+	sandbox := run(t, grafanaImage, volumes, network.WithNetwork([]string{"pod"}, nw),
 		testcontainers.WithExposedPorts(sidecarPort, grafanaPort),
 		testcontainers.WithConfigModifier(func(c *container.Config) { c.User = "0" }),
 		testcontainers.WithEntrypoint("sh", "-c"),
 		testcontainers.WithFiles(file("/provider.yaml", readFile(t, "provider.yaml"))),
 		testcontainers.WithCmd("cd "+provisioningPath+" && mkdir -p dashboards datasources alerting && "+
-			"cp /provider.yaml dashboards/ && chown -R 472:0 . "+dashboardsPath+" && echo prepared && exec sleep 3600"),
+			"cp /provider.yaml dashboards/ && chown -R 65532:65532 . "+dashboardsPath+" && echo prepared && exec sleep 3600"),
 		testcontainers.WithWaitStrategy(wait.ForLog("prepared")),
 	)
 
@@ -219,7 +223,7 @@ func startPod(t *testing.T) *pod {
 	// Grafana may only start when all files are in place.
 	p.waitReady(t)
 
-	grafana := run(t, cmp.Or(os.Getenv("GRAFANA_IMAGE"), "grafana/grafana:13.4.1"), volumes, inPod(false),
+	grafana := run(t, grafanaImage, volumes, inPod(false),
 		kubeFiles(files, "api-token", "ca.crt"),
 		testcontainers.WithEnv(map[string]string{
 			"GF_SECURITY_ADMIN_PASSWORD":             "secret",

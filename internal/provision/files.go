@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -21,8 +19,8 @@ import (
 )
 
 const (
-	urlSuffix     = ".url"
-	scriptTimeout = 5 * time.Minute
+	urlSuffix  = ".url"
+	gzipSuffix = ".gz"
 )
 
 // Reloader makes Grafana read provisioning files again.
@@ -39,10 +37,9 @@ type Files struct {
 	grafana   Reloader
 	logger    *slog.Logger
 
-	dashboards    map[string]download.Request
-	refresh       bool
-	scriptPending bool
-	skipReload    bool
+	dashboards map[string]download.Request
+	refresh    bool
+	skipReload bool
 }
 
 // NewFiles creates a Files provisioner. Without a Reloader, Grafana is assumed
@@ -91,6 +88,8 @@ func NewFiles(
 type file struct {
 	path string
 	data []byte
+	// compressed is set if the content is gzipped, but the file isn't.
+	compressed bool
 	// download is the key of the download that provides the data, if any.
 	download string
 	request  download.Request
@@ -119,29 +118,36 @@ func (f *Files) Stage(ctx context.Context, objects []kube.Object) error {
 	var errs []error
 
 	for path, w := range wanted {
-		if w.download == "" {
-			desired[path] = w.data
-			continue
+		if w.download != "" {
+			result := downloaded[w.download]
+			w.data = result.Data
+
+			if result.Err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", w.origin, result.Err))
+			}
+
+			if result.Data == nil {
+				// Keep what an earlier run of the sidecar downloaded.
+				keep[path] = true
+				continue
+			}
 		}
 
-		result := downloaded[w.download]
-		if result.Err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", w.origin, result.Err))
+		if w.compressed {
+			var err error
+			if w.data, err = decompress(w.data); err != nil {
+				f.logger.Error("Skipping key", "source", w.origin, "error", err)
+
+				keep[path] = true
+
+				continue
+			}
 		}
 
-		if result.Data == nil {
-			// Keep what an earlier run of the sidecar downloaded.
-			keep[path] = true
-		} else {
-			desired[path] = result.Data
-		}
+		desired[path] = w.data
 	}
 
 	err := f.target.Apply(desired, keep)
-
-	if f.target.ReloadPending() && f.cfg.Script != "" {
-		f.scriptPending = true
-	}
 
 	var pathErr *files.PathError
 	if err != nil && !errors.As(err, &pathErr) {
@@ -180,6 +186,11 @@ func (f *Files) collect(objects []kube.Object) map[string]file {
 				f.logger.Error("Skipping key without a URL", "resource", obj.String(), "key", key)
 				return
 			}
+		}
+
+		// Grafana only reads plain files.
+		if name, ok := strings.CutSuffix(filename, gzipSuffix); ok && filepath.Ext(name) == dashboardExt {
+			filename, w.compressed = name, true
 		}
 
 		if f.cfg.UniqueFilenames {
@@ -229,20 +240,10 @@ func (f *Files) folder(obj *kube.Object) string {
 	return folder
 }
 
-// Publish runs the script and reloads Grafana if files changed. It returns
-// whether Grafana was reloaded.
+// Publish reloads Grafana if files changed. It returns whether it did.
 func (f *Files) Publish(ctx context.Context) (bool, error) {
 	if !f.target.ReloadPending() {
 		return false, nil
-	}
-
-	if f.scriptPending {
-		f.scriptPending = false
-
-		if err := f.runScript(ctx); err != nil {
-			// Grafana should still get the files.
-			f.logger.Error("Script failed", "script", f.cfg.Script, "error", err)
-		}
 	}
 
 	reload := !f.skipReload
@@ -261,24 +262,6 @@ func (f *Files) Publish(ctx context.Context) (bool, error) {
 	f.skipReload = f.grafana == nil || !*f.cfg.Reload.Enabled
 
 	return reload, nil
-}
-
-func (f *Files) runScript(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, scriptTimeout)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, f.cfg.Script) //nolint:gosec // The script is given by the operator.
-	if info, err := os.Stat(f.cfg.Script); err == nil && info.Mode()&0o111 == 0 {
-		cmd = exec.CommandContext(ctx, "sh", f.cfg.Script) //nolint:gosec // See above.
-	}
-
-	// Don't wait for background processes of the script.
-	cmd.WaitDelay = time.Second
-
-	out, err := cmd.CombinedOutput()
-	f.logger.Info("Ran script", "script", f.cfg.Script, "output", strings.TrimSpace(string(out)))
-
-	return err
 }
 
 // Resync returns how often Stage and Publish should run without a change.

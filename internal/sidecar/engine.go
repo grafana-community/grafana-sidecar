@@ -27,6 +27,9 @@ const (
 	// that they are handled in order.
 	initialWait  = 10 * time.Second
 	syncedPeriod = 50 * time.Millisecond
+
+	checkInterval = 3 * time.Second
+	checkTimeout  = 5 * time.Second
 )
 
 // Provisioner brings a complete set of resources to Grafana.
@@ -60,6 +63,7 @@ type Engine struct {
 
 	units []*unit
 	wake  chan struct{}
+	check func(ctx context.Context) error
 
 	// blockedUntil is set if no request to Grafana can succeed, no matter for
 	// which provisioner.
@@ -122,6 +126,42 @@ func (e *Engine) Add(
 	return nil
 }
 
+// CheckGrafana makes Run call check regularly and sync everything again after an
+// outage, because Grafana can lose its database when it restarts.
+func (e *Engine) CheckGrafana(check func(ctx context.Context) error) { e.check = check }
+
+func (e *Engine) runChecks(ctx context.Context) {
+	ticker := time.NewTicker(checkInterval)
+	defer ticker.Stop()
+
+	down := false
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+
+		checkCtx, cancel := context.WithTimeout(ctx, checkTimeout)
+		err := e.check(checkCtx)
+
+		cancel()
+
+		if err == nil && down {
+			e.logger.Info("Grafana is back, syncing everything again")
+
+			for _, u := range e.units {
+				u.markDirty(time.Now())
+			}
+
+			e.notify()
+		}
+
+		down = err != nil
+	}
+}
+
 func (e *Engine) notify() {
 	select {
 	case e.wake <- struct{}{}:
@@ -149,6 +189,13 @@ func (e *Engine) Ready() bool {
 func (e *Engine) Run(ctx context.Context) {
 	stop := e.start(ctx)
 	defer stop()
+
+	if e.check != nil {
+		var wg sync.WaitGroup
+		defer wg.Wait()
+
+		wg.Go(func() { e.runChecks(ctx) })
+	}
 
 	e.waitForSync(ctx, initialWait)
 

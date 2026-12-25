@@ -52,7 +52,9 @@ func oneLine(body []byte) string { return strings.Join(strings.Fields(string(bod
 type Client struct {
 	baseURL string
 	http    *http.Client
-	dynamic dynamic.Interface
+	// anonymous sends no credentials.
+	anonymous *http.Client
+	dynamic   dynamic.Interface
 }
 
 // NewClient creates a Client.
@@ -74,12 +76,12 @@ func NewClient(cfg *config.Grafana) (*Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone() //nolint:errcheck,forcetypeassert // Always true.
 	transport.TLSClientConfig = tlsConfig
 
+	// A redirect could send the credentials somewhere else.
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	httpClient := &http.Client{
-		Timeout:   cfg.Timeout.Duration,
-		Transport: &authTransport{cfg: cfg, next: transport},
-		// A redirect could send the credentials somewhere else.
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Timeout: cfg.Timeout.Duration, Transport: &authTransport{cfg: cfg, next: transport}, CheckRedirect: noRedirect,
 	}
+	anonymous := &http.Client{Timeout: cfg.Timeout.Duration, Transport: transport, CheckRedirect: noRedirect}
 
 	baseURL := strings.TrimRight(cfg.URL, "/")
 
@@ -90,7 +92,7 @@ func NewClient(cfg *config.Grafana) (*Client, error) {
 		return nil, fmt.Errorf("create Grafana client: %w", err)
 	}
 
-	return &Client{baseURL: baseURL, http: httpClient, dynamic: dyn}, nil
+	return &Client{baseURL: baseURL, http: httpClient, anonymous: anonymous, dynamic: dyn}, nil
 }
 
 type authTransport struct {
@@ -156,18 +158,23 @@ func (t *authTransport) send(req *http.Request, unauthorized error) (*http.Respo
 // Reload makes Grafana read provisioning files again. Grafana answers after it
 // has applied them.
 func (c *Client) Reload(ctx context.Context, path string) error {
-	return c.do(ctx, http.MethodPost, path, nil)
+	return do(ctx, c.http, http.MethodPost, c.baseURL, path, nil)
 }
 
-func (c *Client) do(ctx context.Context, method, path string, into any) error {
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, http.NoBody)
+// Health returns an error if Grafana or its database is down.
+func (c *Client) Health(ctx context.Context) error {
+	return do(ctx, c.anonymous, http.MethodGet, c.baseURL, "/api/health", nil)
+}
+
+func do(ctx context.Context, client *http.Client, method, baseURL, path string, into any) error {
+	req, err := http.NewRequestWithContext(ctx, method, baseURL+path, http.NoBody)
 	if err != nil {
 		return fmt.Errorf("create request: %w", err)
 	}
 
 	req.Header.Set("Accept", "application/json")
 
-	res, err := c.http.Do(req)
+	res, err := client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -199,7 +206,7 @@ func (c *Client) do(ctx context.Context, method, path string, into any) error {
 func (c *Client) PreferredVersion(ctx context.Context, group string) (string, error) {
 	var g metav1.APIGroup
 
-	err := c.do(ctx, http.MethodGet, "/apis/"+group, &g)
+	err := do(ctx, c.http, http.MethodGet, c.baseURL, "/apis/"+group, &g)
 	if isNotFound(err) {
 		return "", nil
 	}
@@ -211,7 +218,7 @@ func (c *Client) PreferredVersion(ctx context.Context, group string) (string, er
 func (c *Client) ResourceName(ctx context.Context, group, version, kind string) (string, error) {
 	var list metav1.APIResourceList
 
-	err := c.do(ctx, http.MethodGet, "/apis/"+group+"/"+version, &list)
+	err := do(ctx, c.http, http.MethodGet, c.baseURL, "/apis/"+group+"/"+version, &list)
 	if isNotFound(err) {
 		return "", nil
 	}

@@ -172,27 +172,6 @@ func TestFilesNames(t *testing.T) {
 	assertFile(t, "1", dir, "ns", "Team", "namespace_ns.configmap_cm.a.json")
 }
 
-func TestFilesScript(t *testing.T) {
-	t.Parallel()
-
-	dir, out := t.TempDir(), filepath.Join(t.TempDir(), "out")
-	script := filepath.Join(t.TempDir(), "script")
-	require.NoError(t, os.WriteFile(script, []byte("echo x >> "+out+"; exit 1"), 0o600))
-
-	grafana := &fakeReloader{err: errors.New("down")}
-	files := newFiles(t, dir, grafana, func(p *config.Provisioner) { p.Script = script })
-
-	require.NoError(t, files.Stage(t.Context(), []kube.Object{object("a", map[string]string{"a": "1"})}))
-
-	_, err := files.Publish(t.Context())
-	require.ErrorContains(t, err, "down")
-
-	grafana.err = nil
-
-	assert.True(t, publish(t, files))
-	assertFile(t, "x\n", out)
-}
-
 func TestFilesDownload(t *testing.T) {
 	t.Parallel()
 
@@ -231,4 +210,25 @@ func TestFilesDownload(t *testing.T) {
 	assert.NotContains(t, err.Error(), "secret")
 	assertFile(t, "usersecret", dir, "a.json")
 	assert.False(t, publish(t, files))
+}
+
+func TestFilesGzip(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	files := newFiles(t, dir, &fakeReloader{}, nil)
+	obj := object("a", nil)
+	obj.Binary = map[string][]byte{"a.json.gz": gzipped(t, "{}"), "b.gz": gzipped(t, "b")}
+
+	require.NoError(t, files.Stage(t.Context(), []kube.Object{obj}))
+	assert.FileExists(t, filepath.Join(dir, "b.gz"), "only JSON is decompressed")
+
+	// The last version is kept.
+	obj.Binary["a.json.gz"] = obj.Binary["a.json.gz"][:15]
+
+	require.NoError(t, files.Stage(t.Context(), []kube.Object{obj}))
+
+	raw, err := os.ReadFile(filepath.Join(dir, "a.json"))
+	require.NoError(t, err)
+	assert.JSONEq(t, "{}", string(raw))
 }

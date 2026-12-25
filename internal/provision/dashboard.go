@@ -51,6 +51,11 @@ func convertDashboard(d *config.Dashboard, raw []byte) ([]byte, error) {
 		raw = decoded
 	}
 
+	raw, err := decompress(raw)
+	if err != nil {
+		return nil, err
+	}
+
 	// Numbers must not lose precision.
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()

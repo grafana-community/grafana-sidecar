@@ -1,9 +1,13 @@
 package provision
 
 import (
+	"bytes"
+	"compress/gzip"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -237,7 +241,7 @@ func TestDashboardVersions(t *testing.T) {
 	} {
 		got, err := parseDashboard(&dashboardSource{data: []byte(content)})
 		require.NoError(t, err)
-		assert.Equal(t, want, got.manifest.GetAPIVersion())
+		assert.Equal(t, want, got.GetAPIVersion())
 	}
 }
 
@@ -277,6 +281,70 @@ func TestDashboardsDownload(t *testing.T) {
 	require.ErrorAs(t, d.Stage(t.Context(), []kube.Object{fromURL}), &partial)
 	assert.False(t, publishDashboards(t, d))
 	assert.Len(t, listNames(t, client, dashboards), 2)
+}
+
+func gzipped(t *testing.T, content string) []byte {
+	t.Helper()
+
+	var out bytes.Buffer
+
+	writer := gzip.NewWriter(&out)
+	_, err := writer.Write([]byte(content))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+
+	return out.Bytes()
+}
+
+func TestDashboardsGzip(t *testing.T) {
+	t.Parallel()
+
+	compressed := gzipped(t, `{"title":"Compressed"}`)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(compressed) }))
+	t.Cleanup(server.Close)
+
+	client := newDashboardClient()
+	d := newDashboards(t, client, func(p *config.Provisioner) {
+		p.Dashboards = []config.Dashboard{{Path: "a.json", URL: server.URL}}
+	})
+	obj := object("a", map[string]string{"b.json.gz.url": server.URL})
+	obj.Binary = map[string][]byte{
+		"c.json.gz": compressed, "bomb.json.gz": gzipped(t, strings.Repeat(" ", maxDecompressed+1)), "broken.json.gz": compressed[:20],
+	}
+
+	require.True(t, syncDashboards(t, d, obj))
+	assert.Len(t, listNames(t, client, dashboards), 3)
+	assert.Len(t, d.failed, 2)
+}
+
+func TestDashboardsTwoReplicas(t *testing.T) {
+	t.Parallel()
+
+	client := newDashboardClient()
+	d := newDashboards(t, client, nil)
+
+	// The other replica creates the same dashboard first.
+	client.PrependReactor("create", "dashboards", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		create, ok := action.(clienttesting.CreateAction)
+		require.True(t, ok)
+		require.NoError(t, client.Tracker().Create(dashboards, create.GetObject(), "default"))
+
+		return true, nil, apierrors.NewAlreadyExists(dashboards.GroupResource(), "a")
+	})
+
+	assert.False(t, syncDashboards(t, d, object("a", map[string]string{"a.json": `{"uid":"a","title":"A"}`})))
+	assert.Len(t, listNames(t, client, dashboards), 1)
+}
+
+func TestJoinErrors(t *testing.T) {
+	t.Parallel()
+
+	require.NoError(t, joinErrors([]error{nil}))
+
+	err := joinErrors(append([]error{nil}, slices.Repeat([]error{errNotJSON}, 7)...))
+	require.ErrorIs(t, err, errNotJSON)
+	require.ErrorContains(t, err, "and 2 more errors")
 }
 
 func TestDashboardsErrors(t *testing.T) {

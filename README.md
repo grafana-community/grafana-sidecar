@@ -103,12 +103,13 @@ Settings of every provisioner:
 | `folderPerNamespace` | `false`                        | Put files into a subfolder named after the namespace.                  |
 | `uniqueFilenames`    | `false`                        | Name files `namespace_<namespace>.<kind>_<name>.<key>`.                |
 | `fileMode`           | `"0644"`                       |                                                                        |
-| `script`             |                                | Script to run after files changed and before the reload. The image contains `sh`, but no Python. |
 | `reload.enabled`     | `true`                         |                                                                        |
 | `reload.initial`     | `true`                         | Set to `false` if Grafana starts after the first sync.                 |
 | `reload.path`        | depends on the type            | Path of the reload endpoint.                                           |
 
 `alerting` can also use the API instead of files, see [Alerting through the API](#alerting-through-the-api).
+
+Keys that end in `.json.gz` are decompressed and lose the `.gz`.
 
 If several resources provide the same file, the oldest resource wins and a warning is logged.
 
@@ -117,6 +118,10 @@ If several resources provide the same file, the oldest resource wins and a warni
 The `dashboards` provisioner sends dashboards to the API of Grafana. This needs no shared volume, no dashboard provider
 and no reload. Keys of ConfigMaps and Secrets that end in `.json` contain either the classic JSON of a dashboard, or an
 object of the API `dashboard.grafana.app`, which is what Grafana exports for dashboards with the V2 schema.
+
+Dashboards that are too large for a ConfigMap can be compressed with gzip. The key has to end in `.json.gz`. Kubernetes
+stores it in `binaryData`, for example with `kubectl create configmap my-dashboard --from-file=dashboard.json.gz`.
+Downloads can be compressed as well. The limit is 16 MiB after decompression.
 
 ```yaml
 provisioners:
@@ -139,6 +144,7 @@ provisioners:
 - Grafana shows the dashboards as provisioned and rejects changes in the UI.
 - If a dashboard becomes invalid or can't be downloaded, the last version stays in Grafana.
 - Dashboards appear shortly after Grafana has started, because the API has to be up.
+- When Grafana comes back after an outage, all dashboards are checked again, in case it lost its database.
 - Dashboards with an old `schemaVersion` work. Grafana migrates them, so it doesn't validate them against its schema.
 
 With `target: files`, the dashboards are [written to files](#provisioners-that-write-files) as with k8s-sidecar. Grafana
@@ -170,7 +176,7 @@ provisioners:
 | `headers`    | Request headers. They are not sent to another host after a redirect.                                   |
 | `base64`     | `true` if the response is encoded with base64.                                                         |
 | `title`      | New title of the dashboard.                                                                            |
-| `datasource` | Replaces every data source that is given by name, but not those given by type and UID.                 |
+| `datasource` | Replaces every data source that is given by name, but not those given by type and UID. Only for classic dashboards, use `inputs` with the V2 schema. |
 | `inputs`     | Values for placeholders such as `${DS_PROMETHEUS}` or `$DS_PROMETHEUS`.                                |
 
 `url` and `headers` can contain `$__file{<path>}` and `$__env{<name>}`, as in the configuration of Grafana. If a download
@@ -409,6 +415,10 @@ The recommended setup is a [native sidecar](https://kubernetes.io/docs/concepts/
 init container with `restartPolicy: Always` and a startup probe on `/readyz`. Grafana then starts with all files in
 place, and `reload.initial: false` avoids a needless reload.
 
+- The image is based on distroless and runs as user 65532. If other containers share its volumes, set `fsGroup` or run it
+  with the user of Grafana, `runAsUser: 472`.
+- `GOMEMLIMIT` is set to 90 % of the memory limit of the container, unless the variable is set. The content of all
+  ConfigMaps and Secrets is kept in memory, so the limit has to be well above their total size.
 - `/readyz` and `/healthz` succeed after the first sync to disk. They don't depend on Grafana.
 - `/livez` succeeds while the process runs. Use this one for liveness probes.
 - `/metrics` has Prometheus metrics with the prefix `grafana_sidecar_`.
@@ -429,7 +439,7 @@ deletes the dashboards of a removed provider when it starts, and the sidecar the
 | `METHOD=WATCH`, `SLEEP`, `LIST`            | `method: watch`, `method: poll`, `--once`                      |
 | `SLEEP_TIME`                               | `pollInterval`                                                 |
 | `UNIQUE_FILENAMES`, `DEFAULT_FILE_MODE`    | `uniqueFilenames`, `fileMode`                                  |
-| `SCRIPT`, `REQ_SKIP_INIT`                  | `script`, `reload.initial: false`                              |
+| `REQ_SKIP_INIT`                            | `reload.initial: false`                                        |
 | `REQ_URL`                                  | `grafana.url` and `reload.path`                                |
 | `REQ_USERNAME`, `REQ_PASSWORD`, `REQ_TOKEN_FILE` | see [Credentials](#credentials)                          |
 | `SKIP_TLS_VERIFY`, `REQ_SKIP_TLS_VERIFY`   | `insecureSkipVerify` of `kubernetes`, `grafana` and `downloads` |
@@ -440,7 +450,8 @@ Different on purpose:
 - The folder annotation can't point outside of `folder` and `additionalFolders`.
 - `ENABLE_5XX` is gone. Only a successful download replaces a file.
 - `REQ_METHOD` and `REQ_PAYLOAD` are gone, because Grafana's reload endpoints don't need them.
-- Scripts can't use Python.
+- `SCRIPT` is gone. The image has no shell or other tools that a script could use.
+- `.json.gz` files are decompressed.
 
 Grafana itself keeps a data source or an alerting resource when its file disappears. Use `prune: true` or
 `deleteDatasources` in the data source file and the `delete...` lists of alerting files to remove them.
@@ -467,6 +478,7 @@ The list `dashboards` of the provisioner replaces the init container `download-d
 
 ```sh
 make lint test
+make image # Needs GoReleaser and Docker.
 make e2e   # Needs Docker. Uses Testcontainers to run the image with a Kubernetes API server and Grafana.
 ```
 

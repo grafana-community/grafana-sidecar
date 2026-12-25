@@ -324,3 +324,29 @@ func TestServer(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, status("/healthz"))
 }
+
+func TestEngineSyncsAfterOutage(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture()
+		f.add(t, "a")
+
+		var down atomic.Bool
+
+		f.engine.CheckGrafana(func(context.Context) error {
+			if down.Load() {
+				return errors.New("down")
+			}
+
+			return nil
+		})
+
+		after := f.run(t)
+		assert.Equal(t, []string{"stage a", "publish a"}, after(time.Minute))
+		down.Store(true)
+		assert.Empty(t, after(time.Minute))
+		down.Store(false)
+		assert.Equal(t, []string{"stage a", "publish a"}, after(time.Minute))
+	})
+}

@@ -211,10 +211,11 @@ func newWatchSource(
 		informer = corev1informers.NewFilteredConfigMapInformer(client, t.namespace, 0, nil, t.apply)
 	}
 
-	// The managed fields are not needed and can be larger than the object.
+	// These are not needed and can be larger than the object.
 	err := informer.SetTransform(func(obj any) (any, error) {
 		if o, ok := obj.(metav1.Object); ok {
 			o.SetManagedFields(nil)
+			delete(o.GetAnnotations(), corev1.LastAppliedConfigAnnotation)
 		}
 
 		return obj, nil
