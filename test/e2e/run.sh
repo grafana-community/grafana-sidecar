@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Runs the image against a real Kubernetes API server and a real Grafana.
+set -euo pipefail
+
+IMAGE=${IMAGE:-ghcr.io/grafana-community/grafana-sidecar:dev}
+GRAFANA_IMAGE=${GRAFANA_IMAGE:-grafana/grafana:13.4.1}
+K3S_IMAGE=${K3S_IMAGE:-rancher/k3s:v1.36.2-k3s1}
+
+id=sidecar-e2e-$$
+work=$(mktemp -d)
+here=$(cd "$(dirname "$0")" && pwd)
+
+cleanup() {
+  status=$?
+  if [ "$status" -ne 0 ]; then
+    docker logs "$id-sidecar" 2>&1 | tail -n 50 || true
+  fi
+  docker rm -fv "$id-sidecar" "$id-grafana" "$id-k3s" >/dev/null 2>&1 || true
+  docker volume rm "$id-provisioning" "$id-dashboards" >/dev/null 2>&1 || true
+  docker network rm "$id" >/dev/null 2>&1 || true
+  rm -rf "$work"
+  exit "$status"
+}
+trap cleanup EXIT
+
+eventually() {
+  local what=$1
+  shift
+  for _ in $(seq 60); do
+    if "$@" >/dev/null 2>&1; then
+      echo "ok: $what"
+      return
+    fi
+    sleep 1
+  done
+  echo "FAILED: $what" >&2
+  return 1
+}
+
+kubectl() { docker exec -i "$id-k3s" kubectl "$@"; }
+api() { docker exec "$id-grafana" curl -sf -u admin:secret "http://localhost:3000$1"; }
+absent() { ! api "$1"; }
+published() { docker exec "$id-sidecar" wget -qO- http://127.0.0.1:8080/metrics | grep "publishes_total{provisioner=\"$1\",result=\"success\"} $2\$"; }
+ready() { docker exec "$id-sidecar" wget -qO- http://127.0.0.1:8080/readyz; }
+
+docker network create "$id" >/dev/null
+# Only the API server is needed.
+docker run -d --name "$id-k3s" --hostname k3s --network "$id" --privileged "$K3S_IMAGE" server --disable-agent \
+  --disable coredns,local-storage,metrics-server,servicelb,traefik --tls-san "$id-k3s" >/dev/null
+eventually "Kubernetes API is up" kubectl get serviceaccount default
+docker exec "$id-k3s" cat /etc/rancher/k3s/k3s.yaml | sed "s/127.0.0.1/$id-k3s/" >"$work/kubeconfig"
+chmod 0755 "$work"
+chmod 0644 "$work/kubeconfig"
+
+kubectl apply -f - <"$here/resources.yaml" >/dev/null
+
+docker volume create "$id-provisioning" >/dev/null
+docker volume create "$id-dashboards" >/dev/null
+docker run --rm --user 0 --entrypoint sh -v "$id-provisioning:/etc/grafana/provisioning" -v "$id-dashboards:/tmp/dashboards" \
+  -v "$here:/e2e:ro" "$IMAGE" -c 'cd /etc/grafana/provisioning && mkdir -p dashboards datasources alerting &&
+    cp /e2e/provider.yaml dashboards/ && chown -R 472:0 /etc/grafana/provisioning /tmp/dashboards'
+
+docker run -d --name "$id-sidecar" --network "$id" --read-only --cap-drop ALL \
+  -e KUBECONFIG=/kube/kubeconfig -e GRAFANA_API_USERNAME=admin -e GRAFANA_API_PASSWORD=secret \
+  -v "$work:/kube:ro" -v "$here:/e2e:ro" \
+  -v "$id-provisioning:/etc/grafana/provisioning" -v "$id-dashboards:/tmp/dashboards" \
+  "$IMAGE" --config.file=/e2e/config.yaml --log.format=logfmt >/dev/null
+eventually "sidecar is ready before Grafana runs" ready
+
+# Joining the network of the sidecar is what containers of a pod do.
+docker run -d --name "$id-grafana" --network "container:$id-sidecar" -e GF_SECURITY_ADMIN_PASSWORD=secret \
+  -v "$id-provisioning:/etc/grafana/provisioning" -v "$id-dashboards:/tmp/dashboards" "$GRAFANA_IMAGE" >/dev/null
+
+folder=/apis/folder.grafana.app/v1/namespaces/default/folders/e2e
+eventually "datasource" api /api/datasources/uid/e2e
+eventually "contact point" sh -c "docker exec $id-grafana curl -sf -u admin:secret http://localhost:3000/api/v1/provisioning/contact-points | grep e2e"
+eventually "dashboard" api /api/dashboards/uid/one
+eventually "folder from a manifest" api "$folder"
+eventually "one initial reload" published dashboards 1
+
+{
+  for i in $(seq 30); do
+    cat <<EOF
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: burst-$i, namespace: default, labels: {grafana_dashboard: "1"}}
+data: {burst-$i.json: '{"uid": "burst-$i", "title": "Burst $i", "schemaVersion": 41}'}
+EOF
+  done
+} | kubectl apply -f - >/dev/null
+eventually "dashboards of a burst" api /api/dashboards/uid/burst-30
+sleep 2
+eventually "one reload for the burst" published dashboards 2
+
+kubectl delete configmap one manifests >/dev/null
+eventually "dashboard is deleted" absent /api/dashboards/uid/one
+eventually "folder is deleted" absent "$folder"

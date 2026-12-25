@@ -1,0 +1,12 @@
+provisioners:
+  - type: datasources
+    namespaces: [ALL]
+  - type: alerting
+    namespaces: [ALL]
+  - type: dashboards
+    namespaces: [ALL]
+  - type: manifests
+    namespaces: [ALL]
+    resources:
+      - group: folder.grafana.app
+        kind: Folder

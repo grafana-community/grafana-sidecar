@@ -1,0 +1,232 @@
+// Package grafana talks to the HTTP API of Grafana.
+package grafana
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/rest"
+
+	"github.com/grafana-community/grafana-sidecar/internal/config"
+	"github.com/grafana-community/grafana-sidecar/internal/secretfile"
+)
+
+const maxErrorBody = 1024
+
+// ErrUnauthorized means that Grafana rejected the credentials. Retrying soon is
+// harmful, because Grafana locks the user after a few failed logins.
+var ErrUnauthorized = errors.New("grafana rejected the credentials")
+
+// ErrUnavailable means that Grafana could not be reached at all, for example
+// because it is still starting.
+var ErrUnavailable = errors.New("grafana is not reachable")
+
+// StatusError is an unexpected response.
+type StatusError struct {
+	Code   int
+	Status string
+	Body   string
+}
+
+func (e *StatusError) Error() string {
+	return strings.TrimSpace(fmt.Sprintf("unexpected status %s: %s", e.Status, e.Body))
+}
+
+func oneLine(body []byte) string { return strings.Join(strings.Fields(string(body)), " ") }
+
+// Client is a client for one Grafana instance.
+type Client struct {
+	baseURL string
+	http    *http.Client
+	dynamic dynamic.Interface
+}
+
+// NewClient creates a Client.
+func NewClient(cfg *config.Grafana) (*Client, error) {
+	tlsConfig := &tls.Config{InsecureSkipVerify: cfg.InsecureSkipVerify} //nolint:gosec // Explicitly configured.
+
+	if cfg.CAFile != "" {
+		pem, err := os.ReadFile(cfg.CAFile)
+		if err != nil {
+			return nil, fmt.Errorf("read Grafana CA: %w", err)
+		}
+
+		tlsConfig.RootCAs = x509.NewCertPool()
+		if !tlsConfig.RootCAs.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("no certificate found in %s", cfg.CAFile)
+		}
+	}
+
+	transport := http.DefaultTransport.(*http.Transport).Clone() //nolint:errcheck,forcetypeassert // Always true.
+	transport.TLSClientConfig = tlsConfig
+
+	httpClient := &http.Client{
+		Timeout:   cfg.Timeout.Duration,
+		Transport: &authTransport{cfg: cfg, next: transport},
+		// A redirect could send the credentials somewhere else.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+
+	baseURL := strings.TrimRight(cfg.URL, "/")
+
+	dyn, err := dynamic.NewForConfigAndClient(&rest.Config{Host: baseURL}, httpClient)
+	if err != nil {
+		return nil, fmt.Errorf("create Grafana client: %w", err)
+	}
+
+	return &Client{baseURL: baseURL, http: httpClient, dynamic: dyn}, nil
+}
+
+type authTransport struct {
+	cfg  *config.Grafana
+	next http.RoundTripper
+}
+
+func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	req = req.Clone(req.Context())
+	req.Header.Set("User-Agent", "grafana-sidecar")
+
+	token, err := secretfile.Lookup(t.cfg.TokenFile, "GRAFANA_API_TOKEN")
+	if err != nil {
+		return nil, err
+	}
+
+	if token != "" {
+		if strings.EqualFold(t.cfg.TokenHeader, "Authorization") {
+			token = "Bearer " + token
+		}
+
+		req.Header.Set(t.cfg.TokenHeader, token)
+
+		return t.send(req)
+	}
+
+	username, err := secretfile.Lookup(t.cfg.UsernameFile, "GRAFANA_API_USERNAME")
+	if err != nil {
+		return nil, err
+	}
+
+	password, err := secretfile.Lookup(t.cfg.PasswordFile, "GRAFANA_API_PASSWORD")
+	if err != nil {
+		return nil, err
+	}
+
+	if username != "" && password != "" {
+		req.SetBasicAuth(username, password)
+	}
+
+	return t.send(req)
+}
+
+// send marks connection errors, but not timeouts of requests that take long.
+func (t *authTransport) send(req *http.Request) (*http.Response, error) {
+	res, err := t.next.RoundTrip(req)
+	if err == nil && res.StatusCode == http.StatusUnauthorized {
+		// An error, so that it looks the same to all users of the client.
+		defer func() { _ = res.Body.Close() }()
+
+		body, _ := io.ReadAll(io.LimitReader(res.Body, maxErrorBody)) //nolint:errcheck // Only for the message.
+
+		return nil, fmt.Errorf("%w: %s", ErrUnauthorized, oneLine(body))
+	}
+
+	if err == nil || req.Context().Err() != nil {
+		return res, err
+	}
+
+	return res, fmt.Errorf("%w: %w", ErrUnavailable, err)
+}
+
+// Reload makes Grafana read provisioning files again. Grafana answers after it
+// has applied them.
+func (c *Client) Reload(ctx context.Context, path string) error {
+	return c.do(ctx, http.MethodPost, path, nil)
+}
+
+func (c *Client) do(ctx context.Context, method, path string, into any) error {
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, http.NoBody)
+	if err != nil {
+		return fmt.Errorf("create request: %w", err)
+	}
+
+	req.Header.Set("Accept", "application/json")
+
+	res, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = res.Body.Close() }()
+
+	if res.StatusCode < 200 || res.StatusCode > 299 {
+		body, _ := io.ReadAll(io.LimitReader(res.Body, maxErrorBody)) //nolint:errcheck // Only for the message.
+
+		return fmt.Errorf("%s %s: %w", method, path, &StatusError{
+			Code: res.StatusCode, Status: res.Status, Body: oneLine(body),
+		})
+	}
+
+	if into == nil {
+		_, _ = io.Copy(io.Discard, res.Body) //nolint:errcheck // Lets the connection be reused.
+		return nil
+	}
+
+	if err := json.NewDecoder(res.Body).Decode(into); err != nil {
+		return fmt.Errorf("%s %s: decode response: %w", method, path, err)
+	}
+
+	return nil
+}
+
+// PreferredVersion returns the version Grafana prefers for an API group, or ""
+// if it doesn't serve the group.
+func (c *Client) PreferredVersion(ctx context.Context, group string) (string, error) {
+	var g metav1.APIGroup
+
+	err := c.do(ctx, http.MethodGet, "/apis/"+group, &g)
+	if isNotFound(err) {
+		return "", nil
+	}
+
+	return g.PreferredVersion.Version, err
+}
+
+// ResourceName returns the plural name of a kind, or "" if Grafana doesn't serve it.
+func (c *Client) ResourceName(ctx context.Context, group, version, kind string) (string, error) {
+	var list metav1.APIResourceList
+
+	err := c.do(ctx, http.MethodGet, "/apis/"+group+"/"+version, &list)
+	if isNotFound(err) {
+		return "", nil
+	}
+
+	if err != nil {
+		return "", err
+	}
+
+	for i := range list.APIResources {
+		if r := &list.APIResources[i]; r.Kind == kind && !strings.Contains(r.Name, "/") {
+			return r.Name, nil
+		}
+	}
+
+	return "", nil
+}
+
+func isNotFound(err error) bool {
+	var statusErr *StatusError
+	return errors.As(err, &statusErr) && statusErr.Code == http.StatusNotFound
+}
+
+// Dynamic returns a client for the objects of the Grafana API.
+func (c *Client) Dynamic() dynamic.Interface { return c.dynamic }

@@ -1,0 +1,173 @@
+version: "2"
+linters:
+  enable:
+    - bodyclose
+    - dogsled
+    - errorlint
+    - exhaustive
+    - forbidigo
+    - goconst
+    - gocritic
+    - gocyclo
+    - gomodguard_v2
+    - gosec
+    - importas
+    - makezero
+    - misspell
+    - modernize
+    - nakedret
+    - nestif
+    - nilerr
+    - nolintlint
+    - prealloc
+    - revive
+    - testifylint
+    - thelper
+    - unconvert
+    - unparam
+    - usestdlibvars
+    - whitespace
+
+  settings:
+    dogsled:
+      max-blank-identifiers: 2
+
+    errcheck:
+      check-type-assertions: true
+      check-blank: true
+
+    errorlint:
+      errorf: true
+      asserts: true
+      comparison: true
+
+    exhaustive:
+      default-signifies-exhaustive: false
+
+    forbidigo:
+      forbid:
+        - pattern: ^(fmt\.Print(|f|ln)|print|println)$
+
+    goconst:
+      ignore-tests: true
+      min-len: 3
+      min-occurrences: 3
+
+    gocritic:
+      enabled-checks:
+        - appendCombine
+        - builtinShadow
+        - builtinShadowDecl
+        - httpNoBody
+        - importShadow
+        - paramTypeCombine
+        - sloppyReassign
+        - typeUnparen
+        - unnecessaryBlock
+
+    gocyclo:
+      min-complexity: 25
+
+    gomodguard_v2:
+      blocked:
+        - module: github.com/onsi/gomega
+          recommendations:
+            - github.com/stretchr/testify/assert
+            - github.com/stretchr/testify/require
+
+    importas:
+      no-unaliased: true
+
+      alias:
+        - pkg: k8s.io/api/(\w+)/(v[\w\d]+)
+          alias: $1$2
+        - pkg: k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1
+          alias: apiextensionsv1
+        - pkg: k8s.io/apimachinery/pkg/api/errors
+          alias: apierrors
+        - pkg: k8s.io/apimachinery/pkg/apis/meta/v1
+          alias: metav1
+        - pkg: k8s.io/apimachinery/pkg/util/runtime
+          alias: utilruntime
+
+    makezero:
+      always: false
+
+    misspell:
+      locale: US
+
+    modernize:
+      disable:
+        - omitzero
+
+    nakedret:
+      max-func-lines: 30
+
+    nestif:
+      min-complexity: 10
+
+    nolintlint:
+      allow-unused: false
+      allow-no-explanation: []
+      require-explanation: false
+      require-specific: false
+
+    prealloc:
+      simple: true
+      range-loops: true
+      for-loops: false
+
+    revive:
+      severity: warning
+
+    staticcheck:
+      checks:
+        - all
+        - -ST1005
+
+    thelper:
+      test:
+        first: true
+        name: true
+        begin: true
+      benchmark:
+        first: true
+        name: true
+        begin: true
+      tb:
+        first: true
+        name: true
+        begin: true
+
+    unparam:
+      check-exported: true
+
+    whitespace:
+      multi-if: false
+      multi-func: false
+
+  exclusions:
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+
+    rules:
+      - linters:
+          - errcheck
+          - funlen
+          - gocognit
+          - gosec
+          - gocyclo
+          - unparam
+          - unused
+        path: _test\.go
+
+formatters:
+  enable:
+    - gofumpt
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
