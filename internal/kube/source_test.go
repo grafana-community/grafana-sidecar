@@ -195,3 +195,89 @@ func TestSourcesStayUnsyncedWithoutPermission(t *testing.T) {
 		assert.False(t, sources.HasSynced())
 	}
 }
+
+func TestOverlappingNames(t *testing.T) {
+	t.Parallel()
+
+	client, _ := newClient(t, &corev1.ConfigMap{ObjectMeta: objectMeta("a", "x", 0)})
+
+	sources, err := NewSources(client, provisioner(t, ", namespaces: [ALL], resource: configmap, names: [x, a/configmap/x]"),
+		slog.New(slog.DiscardHandler), func() {}, func() {})
+	require.NoError(t, err)
+	require.Len(t, sources.sources, 2)
+
+	go sources.Run(t.Context())
+
+	eventually(t, sources.HasSynced)
+	assert.Equal(t, []string{"a/configmap/x"}, names(sources.Objects()))
+}
+
+func TestInvalidName(t *testing.T) {
+	t.Parallel()
+
+	p := provisioner(t, "")
+	p.Names = []string{"pod/x"}
+
+	client, _ := newClient(t)
+
+	_, err := NewSources(client, p, slog.New(slog.DiscardHandler), func() {}, func() {})
+	require.Error(t, err)
+}
+
+func TestChangesAreNoticed(t *testing.T) {
+	t.Parallel()
+
+	resource := corev1.SchemeGroupVersion.WithResource("configmaps")
+
+	for _, method := range []string{"watch", "poll"} {
+		client, metadata := newClient(t, &corev1.ConfigMap{ObjectMeta: objectMeta("a", "x", 0)})
+
+		var changes atomic.Int32
+
+		p := provisioner(t, ", resource: configmap, method: "+method)
+		p.PollInterval.Duration = 10 * time.Millisecond
+
+		sources, err := NewSources(client, p, slog.New(slog.DiscardHandler), func() { changes.Add(1) }, func() {})
+		require.NoError(t, err)
+
+		go sources.Run(t.Context())
+
+		eventually(t, sources.HasSynced)
+		time.Sleep(50 * time.Millisecond)
+		assert.EqualValues(t, 1, changes.Load(), method)
+
+		update := func(version string) {
+			changed := objectMeta("a", "x", 0)
+			changed.ResourceVersion = version
+			changed.Annotations = map[string]string{corev1.LastAppliedConfigAnnotation: "large", "a": "b"}
+			partial := &metav1.PartialObjectMetadata{
+				APIVersion: "v1", Kind: "ConfigMap",
+				ObjectMeta: changed,
+			}
+			require.NoError(t, metadata.Tracker().Update(resource, partial, "a"))
+		}
+
+		update("2")
+		eventually(t, func() bool { return changes.Load() == 2 && sources.Objects()[0].ResourceVersion == "2" })
+		assert.Equal(t, "b", sources.Objects()[0].Annotations["a"])
+
+		// The same version again, like after a new list.
+		update("2")
+		time.Sleep(50 * time.Millisecond)
+		assert.EqualValues(t, 2, changes.Load(), method)
+	}
+}
+
+func TestContent(t *testing.T) {
+	t.Parallel()
+
+	content := Content{Text: map[string]string{"b": "1", "d": "2"}, Binary: map[string][]byte{"a": {3}, "c": {4}}}
+	assert.Equal(t, []string{"a", "b", "c", "d"}, content.Keys())
+
+	data, err := content.Bytes("c")
+	require.NoError(t, err)
+	assert.Equal(t, []byte{4}, data)
+
+	_, err = content.Bytes("e")
+	require.ErrorIs(t, err, ErrGone)
+}

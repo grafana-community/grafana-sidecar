@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -78,6 +79,13 @@ func TestParseErrors(t *testing.T) {
 		"bad org":            {`{provisioners: [{type: dashboards, organization: {id: -1}}]}`, "must be positive"},
 		"nothing to do":      {`{provisioners: [{type: dashboards, resource: none}]}`, "needs a list of dashboards"},
 		"other dashboards":   {`{provisioners: [{type: alerting, dashboards: [{}]}]}`, "not supported for type alerting"},
+		"bad name":           {`{provisioners: [{type: dashboards, name: A_b}]}`, "invalid name"},
+		"negative duration":  {`{sync: {debounce: -1s}, provisioners: [{type: dashboards}]}`, "sync.debounce must not be negative"},
+		"negative resync":    {`{provisioners: [{type: dashboards, resyncInterval: -1s}]}`, "resyncInterval must not be negative"},
+		"fast polling":       {`{provisioners: [{type: dashboards, method: poll, pollInterval: 1ms}]}`, "at least 1s"},
+		"reload path":        {`{provisioners: [{type: datasources, reload: {path: "http://x"}}]}`, "must start with /"},
+		"half a resource":    {`{provisioners: [{type: manifests, resources: [{kind: Folder}]}]}`, "need a group and a kind"},
+		"other resources":    {`{provisioners: [{type: dashboards, resources: [{group: a, kind: b}]}]}`, "resources are not supported"},
 		"url":                {`{grafana: {url: "localhost:3000"}, provisioners: [{type: dashboards}]}`, "grafana.url"},
 		"url credentials":    {`{grafana: {url: "http://a:b@c"}, provisioners: [{type: dashboards}]}`, "credentials"},
 	} {
@@ -93,6 +101,7 @@ func TestParseErrors(t *testing.T) {
 		"no source":     {`{path: a.json}`, "exactly one of"},
 		"two sources":   {`{path: a.json, url: "http://a", grafanaCom: {id: 1, revision: 1}}`, "exactly one of"},
 		"no revision":   {`{path: a.json, grafanaCom: {id: 1}}`, "an id and a revision"},
+		"other headers": {`{path: a.json, grafanaCom: {id: 1, revision: 1}, headers: [{name: a}]}`, "together with url"},
 		"extension":     {`{path: a, url: "http://a"}`, "must end in .json"},
 		"header":        {`{path: a.json, url: "http://a", headers: [{name: "A: b"}]}`, "invalid header name"},
 		"same path":     {`{path: a.json, url: "http://a"}, {path: ./a.json, url: "http://a"}`, "used twice"},
@@ -126,6 +135,22 @@ func TestParseErrors(t *testing.T) {
 
 	_, err = Parse([]byte(`{provisioners: [{type: dashboards}]}`), "")
 	require.ErrorContains(t, err, "namespace of the pod is unknown")
+}
+
+func TestLoad(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+
+	_, err := Load(path, "default")
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	require.NoError(t, os.WriteFile(path, []byte(`{provisioners: [{type: dashboards, resource: configmap}]}`), 0o600))
+
+	cfg, err := Load(path, "default")
+	require.NoError(t, err)
+	assert.Equal(t, []Resource{ResourceConfigMap}, cfg.Provisioners[0].Resource.Kinds())
+	assert.Empty(t, ResourceNone.Kinds())
 }
 
 func TestParseName(t *testing.T) {

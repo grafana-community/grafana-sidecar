@@ -3,6 +3,7 @@ package provision
 import (
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +23,7 @@ import (
 	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/grafana-community/grafana-sidecar/internal/config"
+	"github.com/grafana-community/grafana-sidecar/internal/grafana"
 	"github.com/grafana-community/grafana-sidecar/internal/kube"
 )
 
@@ -46,7 +48,7 @@ func newDashboards(t *testing.T, client *fake.FakeDynamicClient, change func(*co
 		change(p)
 	}
 
-	return NewDashboards(p, cfg.Downloads, &fakeAPI{client}, slog.New(slog.DiscardHandler))
+	return NewDashboards(p, cfg.Downloads, &fakeAPI{client: client}, slog.New(slog.DiscardHandler))
 }
 
 func syncDashboards(t *testing.T, d *Dashboards, objects ...kube.Object) bool {
@@ -379,4 +381,158 @@ func TestDashboardsErrors(t *testing.T) {
 	require.ErrorContains(t, err, "dashboard a: no")
 	assert.True(t, changed)
 	assert.Contains(t, listNames(t, client, dashboards), "b")
+}
+
+func TestDashboardsGrafanaErrors(t *testing.T) {
+	t.Parallel()
+
+	refused := apierrors.NewInternalError(errors.New("refused"))
+
+	for name, tt := range map[string]struct{ verb, resource, want string }{
+		"list":          {"list", "dashboards", "list dashboards"},
+		"get":           {"get", "dashboards", "dashboard a: "},
+		"delete":        {"delete", "dashboards", "delete dashboard gone"},
+		"list folders":  {"list", "folders", "list folders"},
+		"create folder": {"create", "folders", `dashboard a: create folder "New"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			client := newDashboardClient()
+			d := newDashboards(t, client, nil)
+			a := map[string]string{"a.json": `{"uid":"a","title":"A"}`}
+			b := object("b", map[string]string{"b.json": `{"uid":"b","title":"B"}`})
+
+			syncDashboards(t, d, object("a", a), b, object("gone", map[string]string{"gone.json": `{"uid":"gone","title":"x"}`}))
+			failOn(client, tt.verb, tt.resource, refused)
+			require.NoError(t, d.Stage(t.Context(), []kube.Object{inFolder("a", "New", a), b}))
+
+			_, err := d.Publish(t.Context())
+			require.ErrorContains(t, err, tt.want)
+			require.ErrorContains(t, err, "refused")
+
+			// It works as soon as Grafana does.
+			client.ReactionChain = client.ReactionChain[1:]
+
+			publishDashboards(t, d)
+
+			got := listNames(t, client, dashboards)
+			require.Len(t, got, 2)
+			assert.NotEmpty(t, got["a"].GetAnnotations()["grafana.app/folder"])
+		})
+	}
+}
+
+func TestDashboardsStopWhenGrafanaIsDown(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct{ verb, resource string }{{"get", "dashboards"}, {"create", "folders"}} {
+		client := newDashboardClient()
+		d := newDashboards(t, client, nil)
+		syncDashboards(t, d, object("old", map[string]string{"old.json": `{"uid":"old","title":"x"}`}))
+		failOn(client, tt.verb, tt.resource, grafana.ErrUnavailable)
+		require.NoError(t, d.Stage(t.Context(), []kube.Object{
+			inFolder("a", "New", map[string]string{"a.json": `{"title":"A"}`, "b.json": `{"title":"B"}`}),
+		}))
+		client.ClearActions()
+
+		_, err := d.Publish(t.Context())
+		require.ErrorIs(t, err, grafana.ErrUnavailable)
+
+		failed := 0
+
+		for _, action := range client.Actions() {
+			assert.NotEqual(t, "delete", action.GetVerb())
+
+			if action.Matches(tt.verb, tt.resource) {
+				failed++
+			}
+		}
+
+		assert.Equal(t, 1, failed, "the second request would fail as well")
+	}
+}
+
+func TestDashboardsNotServed(t *testing.T) {
+	t.Parallel()
+
+	client := newDashboardClient()
+	api := &fakeAPI{client: client, missing: "Folder"}
+	d := newDashboards(t, client, nil)
+	d.manifests.grafana = api
+	require.NoError(t, d.Stage(t.Context(), []kube.Object{inFolder("a", "x", map[string]string{"a.json": `{"title":"A"}`})}))
+
+	for _, kind := range []string{"Folder", "Dashboard"} {
+		api.missing = kind
+
+		_, err := d.Publish(t.Context())
+		require.ErrorContains(t, err, "use Grafana 13.4 or later or target: files", kind)
+	}
+
+	api.err = errors.New("discovery failed")
+
+	_, err := d.Publish(t.Context())
+	require.ErrorIs(t, err, api.err)
+}
+
+// TestDashboardsPages checks that a dashboard on a later page is found.
+func TestDashboardsPages(t *testing.T) {
+	t.Parallel()
+
+	client := newDashboardClient()
+	d := newDashboards(t, client, nil)
+	syncDashboards(t, d, object("a", map[string]string{"old.json": `{"uid":"old","title":"x"}`}))
+
+	page := 0
+
+	client.PrependReactor("list", "dashboards", func(clienttesting.Action) (bool, runtime.Object, error) {
+		if page++; page > 1 {
+			return false, nil, nil
+		}
+
+		list := &unstructured.UnstructuredList{Object: map[string]any{"kind": "DashboardList", "apiVersion": dashboardGroup + "/v1"}}
+		list.SetContinue("next")
+
+		return true, list, nil
+	})
+
+	assert.True(t, syncDashboards(t, d))
+	assert.Equal(t, 2, page)
+	assert.Empty(t, listNames(t, client, dashboards))
+}
+
+func TestDashboardsWithoutPrune(t *testing.T) {
+	t.Parallel()
+
+	client := newDashboardClient()
+	d := newDashboards(t, client, func(p *config.Provisioner) { p.Prune = new(false) })
+	syncDashboards(t, d, object("a", map[string]string{"a.json": `{"uid":"a","title":"x"}`}))
+	assert.False(t, syncDashboards(t, d))
+	assert.Len(t, listNames(t, client, dashboards), 1)
+}
+
+func TestDashboardsInvalidDownload(t *testing.T) {
+	t.Parallel()
+
+	var broken atomic.Bool
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if broken.Load() {
+			_, _ = w.Write([]byte("<html>Please log in</html>"))
+			return
+		}
+
+		_, _ = w.Write([]byte(`{"title":"Downloaded"}`))
+	}))
+	t.Cleanup(server.Close)
+
+	client := newDashboardClient()
+	source := object("a", map[string]string{"a.json.url": server.URL})
+	require.True(t, syncDashboards(t, newDashboards(t, client, nil), source))
+
+	// After a restart, a login page must not replace or delete the dashboard.
+	broken.Store(true)
+
+	assert.False(t, syncDashboards(t, newDashboards(t, client, nil), source))
+	assert.Len(t, listNames(t, client, dashboards), 1)
 }

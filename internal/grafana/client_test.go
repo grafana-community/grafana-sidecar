@@ -1,10 +1,13 @@
 package grafana
 
 import (
+	"crypto/x509"
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -156,6 +159,116 @@ func TestDiscovery(t *testing.T) {
 	assert.Empty(t, version)
 
 	name, err = client.ResourceName(t.Context(), "folder.grafana.app", "v2", "Folder")
+	require.NoError(t, err)
+	assert.Empty(t, name)
+}
+
+func TestHealthNeedsNoCredentials(t *testing.T) {
+	t.Parallel()
+
+	var got *http.Request
+
+	status := http.StatusOK
+	client := newClient(t, serve(t, func(w http.ResponseWriter, r *http.Request) {
+		got = r
+
+		w.WriteHeader(status)
+	}), func(c *config.Grafana) { c.TokenFile = "/does/not/exist" })
+
+	require.NoError(t, client.Health(t.Context()))
+	assert.Equal(t, "/api/health", got.URL.Path)
+	assert.Empty(t, got.Header.Get("Authorization"))
+
+	// The database is down.
+	status = http.StatusServiceUnavailable
+	require.Error(t, client.Health(t.Context()))
+}
+
+func TestMissingCredentials(t *testing.T) {
+	t.Parallel()
+
+	requests := 0
+	url := serve(t, func(http.ResponseWriter, *http.Request) { requests++ })
+
+	for name, change := range map[string]func(*config.Grafana){
+		"token":    func(c *config.Grafana) { c.TokenFile = "/does/not/exist" },
+		"username": func(c *config.Grafana) { c.UsernameFile = "/does/not/exist" },
+		"password": func(c *config.Grafana) { c.PasswordFile = "/does/not/exist" },
+	} {
+		require.ErrorIs(t, newClient(t, url, change).Reload(t.Context(), "/"), os.ErrNotExist, name)
+	}
+
+	assert.Zero(t, requests)
+}
+
+func TestCertificates(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(server.Close)
+
+	ca := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}))
+
+	var unknown x509.UnknownAuthorityError
+
+	require.ErrorAs(t, newClient(t, server.URL, nil).Health(t.Context()), &unknown)
+	require.NoError(t, newClient(t, server.URL, func(c *config.Grafana) { c.CAFile = secret(t, ca) }).Health(t.Context()))
+	require.NoError(t, newClient(t, server.URL, func(c *config.Grafana) { c.InsecureSkipVerify = true }).Health(t.Context()))
+
+	_, err := NewClient(&config.Grafana{URL: server.URL, CAFile: "/does/not/exist"})
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	_, err = NewClient(&config.Grafana{URL: server.URL, CAFile: secret(t, "x")})
+	require.ErrorContains(t, err, "no certificate found")
+
+	_, err = NewClient(&config.Grafana{URL: "http://a b"})
+	require.Error(t, err)
+}
+
+func TestMetadata(t *testing.T) {
+	t.Parallel()
+
+	client := newClient(t, serve(t, func(w http.ResponseWriter, r *http.Request) {
+		// Grafana leaves out the content only if it is asked to.
+		if !strings.Contains(r.Header.Get("Accept"), "as=PartialObjectMetadataList") {
+			w.WriteHeader(http.StatusNotAcceptable)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"kind": "PartialObjectMetadataList", "apiVersion": "meta.k8s.io/v1",
+			"items": [{"metadata": {"name": "a"}}]}`))
+	}), nil)
+
+	list, err := client.Metadata().Resource(schema.GroupVersionResource{Group: "g", Version: "v", Resource: "r"}).
+		Namespace("default").List(t.Context(), metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, list.Items, 1)
+	assert.Equal(t, "a", list.Items[0].Name)
+}
+
+func TestDiscoveryErrors(t *testing.T) {
+	t.Parallel()
+
+	status, body := http.StatusOK, "<html>"
+	client := newClient(t, serve(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}), nil)
+
+	_, err := client.PreferredVersion(t.Context(), "g")
+	require.ErrorContains(t, err, "decode response")
+
+	_, err = client.ResourceName(t.Context(), "g", "v1", "Folder")
+	require.ErrorContains(t, err, "decode response")
+
+	// Only 404 means that Grafana doesn't have it.
+	status = http.StatusInternalServerError
+	_, err = client.ResourceName(t.Context(), "g", "v1", "Folder")
+	require.ErrorContains(t, err, "500")
+
+	status, body = http.StatusOK, `{"resources":[{"name":"dashboards","kind":"Dashboard"}]}`
+	name, err := client.ResourceName(t.Context(), "g", "v1", "Folder")
 	require.NoError(t, err)
 	assert.Empty(t, name)
 }

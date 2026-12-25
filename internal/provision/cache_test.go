@@ -186,7 +186,7 @@ func TestManifestsFailedLoadDeletesNothing(t *testing.T) {
 	require.True(t, changed)
 
 	s.err = errUnavailable
-	restarted := NewManifests(m.cfg, &fakeAPI{client}, m.logger)
+	restarted := NewManifests(m.cfg, &fakeAPI{client: client}, m.logger)
 
 	for _, m := range []*Manifests{m, restarted} {
 		require.ErrorIs(t, m.Stage(t.Context(), []kube.Object{s.object("a", "2")}), errUnavailable)
@@ -198,4 +198,60 @@ func TestManifestsFailedLoadDeletesNothing(t *testing.T) {
 		require.NoError(t, err)
 		assert.Len(t, list.Items, 1)
 	}
+}
+
+func TestFailedLoadWhilePublishing(t *testing.T) {
+	t.Parallel()
+
+	client := newDashboardClient()
+	d := newDashboards(t, client, nil)
+	broken := &server{content: map[string]kube.Content{"a": dashboard("a", "A")}}
+	working := &server{content: map[string]kube.Content{"b": dashboard("b", "B")}}
+	objects := []kube.Object{broken.object("a", "1"), working.object("b", "1")}
+
+	require.NoError(t, d.Stage(t.Context(), objects))
+
+	broken.err = errUnavailable
+
+	changed, err := d.Publish(t.Context())
+	require.ErrorIs(t, err, errUnavailable)
+	require.ErrorContains(t, err, "dashboard a: ")
+	assert.True(t, changed)
+	assert.Contains(t, listNames(t, client, dashboards), "b", "others don't have to wait")
+
+	broken.err = nil
+
+	require.True(t, publishDashboards(t, d))
+	assert.Len(t, listNames(t, client, dashboards), 2)
+
+	// It is broken by now, but the event is still on its way.
+	require.NoError(t, client.Resource(dashboards).Namespace("default").Delete(t.Context(), "a", metav1.DeleteOptions{}))
+
+	broken.content["a"] = kube.Content{Text: map[string]string{"a.json": "{"}}
+
+	assert.False(t, publishDashboards(t, d))
+}
+
+func TestFilesFailedLoadWhileWriting(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	f := newFiles(t, dir, &fakeReloader{}, nil)
+	s := &server{content: map[string]kube.Content{"a": {Text: map[string]string{"a.json": "1"}}}}
+	other := object("b", map[string]string{"b.json": "2"})
+
+	require.NoError(t, f.Stage(t.Context(), []kube.Object{s.object("a", "1"), other}))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.json"), []byte("edited"), 0o600))
+	require.NoError(t, os.Remove(filepath.Join(dir, "b.json")))
+
+	s.err = errUnavailable
+
+	// The content is cached, but the file has to be written again.
+	err := f.Stage(t.Context(), []kube.Object{s.object("a", "1"), other})
+	require.ErrorIs(t, err, errUnavailable)
+
+	var partial *PartialError
+
+	require.ErrorAs(t, err, &partial)
+	assertFile(t, "2", dir, "b.json")
 }

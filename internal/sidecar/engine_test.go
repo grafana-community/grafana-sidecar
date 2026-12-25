@@ -350,3 +350,57 @@ func TestEngineSyncsAfterOutage(t *testing.T) {
 		assert.Equal(t, []string{"stage a", "publish a"}, after(time.Minute))
 	})
 }
+
+func TestAddFails(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture()
+	broken := errors.New("invalid name")
+
+	err := f.engine.Add("a", &fakeProvisioner{}, slog.New(slog.DiscardHandler), func(_, _ func()) (Sources, error) {
+		return nil, broken
+	})
+	require.ErrorIs(t, err, broken)
+}
+
+func TestKubernetesErrorsAreCounted(t *testing.T) {
+	t.Parallel()
+
+	registry := prometheus.NewRegistry()
+	engine := NewEngine(time.Second, time.Second, registry, slog.New(slog.DiscardHandler))
+
+	require.NoError(t, engine.Add("a", &fakeProvisioner{}, slog.New(slog.DiscardHandler),
+		func(_, onError func()) (Sources, error) {
+			onError()
+			return &fakeSources{}, nil
+		}))
+
+	rec := httptest.NewRecorder()
+	NewServer("", engine.Ready, registry).Handler.ServeHTTP(rec,
+		httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", http.NoBody))
+	assert.Regexp(t, `grafana_sidecar_kubernetes\w*errors_total\{provisioner="a"\} 1`, rec.Body.String())
+}
+
+func TestStopWhileWaitingForKubernetes(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		for _, run := range []func(*Engine, context.Context) error{
+			(*Engine).RunOnce,
+			func(e *Engine, ctx context.Context) error {
+				e.Run(ctx)
+				return ctx.Err()
+			},
+		} {
+			f := newFixture()
+			_, s := f.add(t, "a")
+			s.synced.Store(false)
+
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			err := run(f.engine, ctx)
+
+			cancel()
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			assert.Empty(t, f.calls, "an incomplete list would delete things")
+		}
+	})
+}

@@ -245,3 +245,17 @@ func TestFilesGzip(t *testing.T) {
 	require.NoError(t, err)
 	assert.JSONEq(t, "{}", string(raw))
 }
+
+func TestFilesOutsideOfFoldersAreSkipped(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	files := newFiles(t, filepath.Join(dir, "dashboards"), &fakeReloader{}, nil)
+
+	outside := object("a", map[string]string{"a.json": "a"})
+	outside.Annotations = map[string]string{config.DefaultFolderAnnotation: "../other"}
+
+	require.NoError(t, files.Stage(t.Context(), []kube.Object{outside, object("b", map[string]string{"b.json": "b"})}))
+	assertFile(t, "b", dir, "dashboards", "b.json")
+	assert.NoDirExists(t, filepath.Join(dir, "other"))
+}

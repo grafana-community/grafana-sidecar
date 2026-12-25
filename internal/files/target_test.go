@@ -1,6 +1,7 @@
 package files
 
 import (
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -159,4 +160,139 @@ func TestResolve(t *testing.T) {
 		require.NoError(t, err, name)
 		assert.Equal(t, tt.want, got, name)
 	}
+}
+
+func TestNewTargetErrors(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	file := filepath.Join(dir, "file")
+	require.NoError(t, os.WriteFile(file, nil, 0o600))
+
+	_, err := NewTarget("test", []string{file}, 0o640, slog.New(slog.DiscardHandler))
+	require.ErrorContains(t, err, "create folder")
+
+	require.NoError(t, os.Mkdir(filepath.Join(dir, reservedPrefix+"-test"), 0o700))
+
+	_, err = NewTarget("test", []string{dir}, 0o640, slog.New(slog.DiscardHandler))
+	require.ErrorContains(t, err, "read state")
+}
+
+func TestBrokenState(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+
+	apply(t, newTarget(t, dir), map[string]string{a: "1", b: "2"})
+	require.NoError(t, os.WriteFile(filepath.Join(dir, reservedPrefix+"-test"), []byte("{"), 0o600))
+
+	target := newTarget(t, dir)
+	assert.False(t, target.Fresh())
+	apply(t, target, map[string]string{a: "1"})
+	assert.FileExists(t, b, "it could belong to somebody else")
+
+	// From now on, everything is known again.
+	apply(t, newTarget(t, dir), nil)
+	assert.NoFileExists(t, a)
+}
+
+func TestStateCanNotBeWritten(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	target := newTarget(t, dir)
+	a := filepath.Join(dir, "a")
+	tmp := filepath.Join(dir, reservedPrefix+"-test.tmp")
+
+	// Something is in the way.
+	require.NoError(t, os.Mkdir(tmp, 0o700))
+
+	err := target.Apply(map[string]File{a: Data([]byte("1"))}, nil)
+	require.ErrorContains(t, err, "write state")
+
+	var pathErr *PathError
+
+	require.NotErrorAs(t, err, &pathErr)
+	assert.NoFileExists(t, a, "a file that nobody would remember")
+
+	require.NoError(t, os.Remove(tmp))
+	apply(t, target, map[string]string{a: "1"})
+	assert.FileExists(t, a)
+}
+
+func TestApplyReadFailure(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	target := newTarget(t, dir)
+	a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+
+	apply(t, target, map[string]string{a: "1"})
+
+	unreadable := errors.New("the API server is down")
+	changed := Data([]byte("2"))
+	changed.Read = func() ([]byte, error) { return nil, unreadable }
+
+	err := target.Apply(map[string]File{a: changed, b: Data([]byte("b"))}, nil)
+	require.ErrorIs(t, err, unreadable)
+	require.ErrorContains(t, err, "write "+a)
+	assert.FileExists(t, b, "other files are written")
+
+	raw, err := os.ReadFile(a)
+	require.NoError(t, err)
+	assert.Equal(t, "1", string(raw))
+
+	apply(t, target, nil)
+	assert.NoFileExists(t, a, "it is still known")
+}
+
+func TestApplyRemoveFailure(t *testing.T) {
+	t.Parallel()
+
+	dir, extra := t.TempDir(), t.TempDir()
+	target := newTarget(t, dir, extra)
+	a, c := filepath.Join(dir, "a"), filepath.Join(extra, "c")
+
+	apply(t, target, map[string]string{a: "1", c: "1"})
+
+	// Somebody replaced the file by a folder with content.
+	require.NoError(t, os.Remove(a))
+	require.NoError(t, os.MkdirAll(filepath.Join(a, "x"), 0o700))
+
+	target = newTarget(t, dir)
+
+	var pathErr *PathError
+
+	require.ErrorAs(t, target.Apply(nil, nil), &pathErr)
+	assert.Contains(t, pathErr.Error(), "remove "+a)
+	assert.FileExists(t, c, "the folder is not configured any more")
+
+	// It is tried again.
+	require.NoError(t, os.Remove(filepath.Join(a, "x")))
+	apply(t, target, nil)
+	assert.NoDirExists(t, a)
+}
+
+func TestApplyKeepsUsedFolders(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	target := newTarget(t, dir)
+	mine, other := filepath.Join(dir, "x", "y", "a"), filepath.Join(dir, "x", "foreign")
+
+	apply(t, target, map[string]string{mine: "1"})
+	require.NoError(t, os.WriteFile(other, nil, 0o600))
+	apply(t, target, nil)
+	assert.NoDirExists(t, filepath.Join(dir, "x", "y"))
+	assert.FileExists(t, other)
+}
+
+func TestApplyOutside(t *testing.T) {
+	t.Parallel()
+
+	outside := filepath.Join(t.TempDir(), "a")
+
+	require.ErrorIs(t, newTarget(t, t.TempDir()).Apply(map[string]File{outside: Data(nil)}, nil), ErrOutside)
+	assert.NoFileExists(t, outside)
 }

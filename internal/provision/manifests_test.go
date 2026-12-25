@@ -2,6 +2,7 @@ package provision
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"slices"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	clienttesting "k8s.io/client-go/testing"
 
 	"github.com/grafana-community/grafana-sidecar/internal/config"
+	"github.com/grafana-community/grafana-sidecar/internal/grafana"
 	"github.com/grafana-community/grafana-sidecar/internal/kube"
 )
 
@@ -32,9 +34,15 @@ var (
 	}
 )
 
-type fakeAPI struct{ client *fake.FakeDynamicClient }
+type fakeAPI struct {
+	client *fake.FakeDynamicClient
+	// err is returned instead of the version or name of a resource.
+	err error
+	// missing is a kind that Grafana doesn't serve.
+	missing string
+}
 
-func (f *fakeAPI) PreferredVersion(context.Context, string) (string, error) { return "v0alpha1", nil }
+func (f *fakeAPI) PreferredVersion(context.Context, string) (string, error) { return "v0alpha1", f.err }
 func (f *fakeAPI) Dynamic() dynamic.Interface                               { return f.client }
 func (f *fakeAPI) Metadata() metadata.Interface                             { return &fakeMetadata{client: f.client} }
 
@@ -63,6 +71,7 @@ func (f *fakeMetadata) List(ctx context.Context, opts metav1.ListOptions) (*meta
 	}
 
 	result := &metav1.PartialObjectMetadataList{}
+	result.Continue = list.GetContinue()
 
 	for i := range list.Items {
 		item := &list.Items[i]
@@ -76,6 +85,10 @@ func (f *fakeMetadata) List(ctx context.Context, opts metav1.ListOptions) (*meta
 }
 
 func (f *fakeAPI) ResourceName(_ context.Context, _, _, kind string) (string, error) {
+	if f.err != nil || kind == f.missing {
+		return "", f.err
+	}
+
 	return map[string]string{
 		"Repository": "repositories", "Connection": "connections", "Dashboard": "dashboards", "Folder": "folders",
 		"Receiver": "receivers", "AlertRule": "alertrules",
@@ -93,7 +106,7 @@ func newManifests(t *testing.T, existing ...runtime.Object) (*Manifests, *fake.F
 			repositories: "RepositoryList", connections: "ConnectionList",
 		}, existing...)
 
-	return NewManifests(&cfg.Provisioners[0], &fakeAPI{client}, slog.New(slog.DiscardHandler)), client
+	return NewManifests(&cfg.Provisioners[0], &fakeAPI{client: client}, slog.New(slog.DiscardHandler)), client
 }
 
 func repository(name, title, token string) string {
@@ -352,4 +365,148 @@ func TestForbiddenConnections(t *testing.T) {
 
 	_, err = syncManifests(t, m, connection)
 	require.ErrorContains(t, err, "forbidden")
+}
+
+func failOn(client *fake.FakeDynamicClient, verb, resource string, err error) {
+	client.PrependReactor(verb, resource, func(clienttesting.Action) (bool, runtime.Object, error) { return true, nil, err })
+}
+
+func TestManifestsGrafanaErrors(t *testing.T) {
+	t.Parallel()
+
+	refused := apierrors.NewInternalError(errors.New("refused"))
+
+	for name, tt := range map[string]struct {
+		verb, resource string
+		want           string
+	}{
+		"get":    {"get", "repositories", `apply Repository "a"`},
+		"update": {"update", "repositories", `apply Repository "a"`},
+		"list":   {"list", "repositories", "refused"},
+		"delete": {"delete", "repositories", "gone: "},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			m, client := newManifests(t)
+			_, err := syncManifests(t, m, repository("a", "one", "x"), repository("gone", "one", "x"), connection)
+			require.NoError(t, err)
+
+			failOn(client, tt.verb, tt.resource, refused)
+
+			_, err = syncManifests(t, m, repository("a", "two", "x"))
+			require.ErrorContains(t, err, tt.want)
+			require.ErrorContains(t, err, "refused")
+
+			// It works as soon as Grafana does.
+			client.ReactionChain = client.ReactionChain[1:]
+
+			_, err = m.Publish(t.Context())
+			require.NoError(t, err)
+
+			list, err := client.Resource(repositories).Namespace("org-2").List(t.Context(), metav1.ListOptions{})
+			require.NoError(t, err)
+			require.Len(t, list.Items, 1)
+			assert.Equal(t, map[string]any{"title": "two"}, list.Items[0].Object["spec"])
+		})
+	}
+}
+
+func TestManifestsStopWhenGrafanaIsDown(t *testing.T) {
+	t.Parallel()
+
+	for _, down := range []error{grafana.ErrUnavailable, grafana.ErrUnauthorized, grafana.ErrTokenRejected} {
+		m, client := newManifests(t)
+		failOn(client, "get", "repositories", down)
+
+		_, err := syncManifests(t, m, repository("a", "x", "x"), repository("b", "x", "x"))
+		require.ErrorIs(t, err, down)
+		assert.Len(t, client.Actions(), 1, "the second request would fail as well")
+	}
+}
+
+func TestManifestsNotServed(t *testing.T) {
+	t.Parallel()
+
+	m, client := newManifests(t)
+	api := &fakeAPI{client: client, missing: "Repository"}
+	m.grafana = api
+
+	_, err := syncManifests(t, m, repository("a", "x", "x"))
+	require.ErrorContains(t, err, "this Grafana does not serve provisioning.grafana.app/v0alpha1, Kind=Repository")
+
+	_, err = syncManifests(t, m)
+	require.NoError(t, err, "there can't be anything to delete")
+
+	api.err = errors.New("discovery failed")
+
+	_, err = syncManifests(t, m, repository("a", "x", "x"))
+	require.ErrorContains(t, err, "discovery failed")
+
+	_, err = syncManifests(t, m)
+	require.ErrorContains(t, err, "discovery failed")
+}
+
+func TestManifestsGzip(t *testing.T) {
+	t.Parallel()
+
+	m, client := newManifests(t)
+	stage := func(data []byte) {
+		obj := withContent(object("cm", nil), kube.Content{Binary: map[string][]byte{"a.yaml.gz": data}})
+		require.NoError(t, m.Stage(t.Context(), []kube.Object{obj}))
+
+		_, err := m.Publish(t.Context())
+		require.NoError(t, err)
+	}
+
+	compressed := gzipped(t, repository("a", "x", "x"))
+	stage(compressed)
+	get(t, client, "a")
+	stage(compressed[:20])
+	get(t, client, "a")
+	stage(gzipped(t, "# empty"))
+
+	_, err := client.Resource(repositories).Namespace("org-2").Get(t.Context(), "a", metav1.GetOptions{})
+	assert.True(t, apierrors.IsNotFound(err))
+}
+
+func TestConnectionIsKeptIfItsUseIsUnknown(t *testing.T) {
+	t.Parallel()
+
+	m, client := newManifests(t)
+	_, err := syncManifests(t, m, connection)
+	require.NoError(t, err)
+
+	client.PrependReactor("list", "repositories", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		list, ok := action.(clienttesting.ListAction)
+		require.True(t, ok)
+
+		// Only the request that includes the repositories of others.
+		if !list.GetListRestrictions().Labels.Empty() {
+			return false, nil, nil
+		}
+
+		return true, nil, apierrors.NewInternalError(errors.New("refused"))
+	})
+	changes(client)
+
+	_, err = syncManifests(t, m)
+	require.ErrorContains(t, err, "find repositories that use a connection")
+	assert.Empty(t, changes(client))
+}
+
+func TestManifestsTakeOver(t *testing.T) {
+	t.Parallel()
+
+	foreign := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "provisioning.grafana.app/v0alpha1", "kind": "Repository",
+		"metadata": map[string]any{"name": "a", "namespace": "org-2"},
+		"spec":     map[string]any{"title": "by hand"},
+	}}
+	m, client := newManifests(t, foreign)
+
+	_, err := syncManifests(t, m, repository("a", "x", "x"))
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"title": "x"}, get(t, client, "a").Object["spec"])
+	assert.Equal(t, "repositories", get(t, client, "a").GetLabels()[provisionerLabel])
 }
