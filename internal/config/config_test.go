@@ -17,6 +17,7 @@ func TestParseDefaults(t *testing.T) {
 provisioners:
   - type: repositories
   - type: dashboards
+    target: files
     fileMode: "0440"
   - type: datasources
 `), "monitoring")
@@ -47,6 +48,7 @@ provisioners:
 
 	assert.Equal(t, "http://localhost:3000", cfg.Grafana.URL)
 	assert.Equal(t, time.Second, cfg.Sync.Debounce.Duration)
+	assert.Equal(t, 5*time.Minute, cfg.Downloads.RefreshInterval.Duration)
 }
 
 func TestParseErrors(t *testing.T) {
@@ -57,27 +59,35 @@ func TestParseErrors(t *testing.T) {
 		"unknown field":      {`{provisioners: [{type: dashboards, lable: x}]}`, `unknown field`},
 		"unknown type":       {`{provisioners: [{type: dashboard}]}`, `unknown type "dashboard"`},
 		"duplicate name":     {`{provisioners: [{type: dashboards}, {type: dashboards, folder: /x}]}`, "used twice"},
-		"duplicate folder":   {`{provisioners: [{type: dashboards}, {type: dashboards, name: b}]}`, "already used by"},
-		"relative folder":    {`{provisioners: [{type: dashboards, folder: x}]}`, "absolute path"},
-		"root folder":        {`{provisioners: [{type: dashboards, additionalFolders: [/]}]}`, "absolute path"},
+		"duplicate folder":   {`{provisioners: [{type: dashboards, target: files}, {type: dashboards, target: files, name: b}]}`, "already used by"},
+		"relative folder":    {`{provisioners: [{type: dashboards, target: files, folder: x}]}`, "absolute path"},
+		"root folder":        {`{provisioners: [{type: dashboards, target: files, additionalFolders: [/]}]}`, "absolute path"},
 		"bad selector":       {`{provisioners: [{type: dashboards, labelSelector: "a in"}]}`, "invalid labelSelector"},
-		"bad mode":           {`{provisioners: [{type: dashboards, fileMode: "999"}]}`, "octal"},
+		"bad mode":           {`{provisioners: [{type: dashboards, target: files, fileMode: "999"}]}`, "octal"},
 		"bad method":         {`{provisioners: [{type: dashboards, method: WATCH}]}`, "unknown method"},
 		"bad resource":       {`{provisioners: [{type: dashboards, resource: pods}]}`, "unknown resource"},
 		"ALL and others":     {`{provisioners: [{type: dashboards, namespaces: [ALL, a]}]}`, "must not combine"},
 		"empty namespace":    {`{provisioners: [{type: dashboards, namespaces: [""]}]}`, "empty name"},
 		"bad resource name":  {`{provisioners: [{type: dashboards, names: [pod/a]}]}`, "invalid resource name"},
 		"manifest folder":    {`{provisioners: [{type: repositories, folder: /x}]}`, "folder settings are not supported"},
-		"files with prune":   {`{provisioners: [{type: dashboards, prune: true}]}`, "not supported for type dashboards"},
+		"files with prune":   {`{provisioners: [{type: dashboards, target: files, prune: true}]}`, "not supported for type dashboards"},
 		"manifest resources": {`{provisioners: [{type: manifests}]}`, "resources must list"},
-		"mode for the API":   {`{provisioners: [{type: repositories, fileMode: "0644"}]}`, "file settings"},
+		"unknown target":     {`{provisioners: [{type: dashboards, target: x}]}`, `target "x" is not supported`},
+		"other target":       {`{provisioners: [{type: datasources, target: api}]}`, "not supported for type datasources"},
+		"mode for the API":   {`{provisioners: [{type: dashboards, fileMode: "0644"}]}`, "file settings"},
+		"nothing to do":      {`{provisioners: [{type: dashboards, resource: none}]}`, "needs a list of dashboards"},
+		"other dashboards":   {`{provisioners: [{type: alerting, dashboards: [{}]}]}`, "not supported for type alerting"},
 		"no notifiers":       {`{provisioners: [{type: notifiers}]}`, `unknown type "notifiers"`},
+		"relative base":      {`{provisioners: [{type: dashboards, folderBase: x}]}`, "folderBase \"x\" must be an absolute path"},
+		"base for files":     {`{provisioners: [{type: dashboards, target: files, folderBase: /x}]}`, "only supported for dashboards with target: api"},
+		"base for manifests": {`{provisioners: [{type: repositories, folderBase: /x}]}`, "folder settings are not supported"},
 		"bad name":           {`{provisioners: [{type: dashboards, name: A_b}]}`, "invalid name"},
 		"negative duration":  {`{sync: {debounce: -1s}, provisioners: [{type: dashboards}]}`, "sync.debounce must not be negative"},
-		"negative resync":    {`{provisioners: [{type: repositories, resyncInterval: -1s}]}`, "resyncInterval must not be negative"},
+		"negative resync":    {`{provisioners: [{type: dashboards, resyncInterval: -1s}]}`, "resyncInterval must not be negative"},
 		"fast polling":       {`{provisioners: [{type: dashboards, method: poll, pollInterval: 1ms}]}`, "at least 1s"},
 		"reload path":        {`{provisioners: [{type: datasources, reload: {path: "http://x"}}]}`, "must start with /"},
 		"half a resource":    {`{provisioners: [{type: manifests, resources: [{kind: Folder}]}]}`, "need a group and a kind"},
+		"other resources":    {`{provisioners: [{type: dashboards, resources: [{group: a, kind: b}]}]}`, "resources are not supported"},
 		"url":                {`{grafana: {url: "localhost:3000"}, provisioners: [{type: dashboards}]}`, "grafana.url"},
 		"url credentials":    {`{grafana: {url: "http://a:b@c"}, provisioners: [{type: dashboards}]}`, "credentials"},
 	} {
@@ -89,7 +99,36 @@ func TestParseErrors(t *testing.T) {
 		})
 	}
 
-	_, err := Parse([]byte(`{provisioners: [{type: dashboards}]}`), "")
+	for name, tt := range map[string]struct{ yaml, want string }{
+		"no source":     {`{path: a.json}`, "exactly one of"},
+		"two sources":   {`{path: a.json, url: "http://a", grafanaCom: {id: 1, revision: 1}}`, "exactly one of"},
+		"no revision":   {`{path: a.json, grafanaCom: {id: 1}}`, "an id and a revision"},
+		"other headers": {`{path: a.json, grafanaCom: {id: 1, revision: 1}, headers: [{name: a}]}`, "together with url"},
+		"extension":     {`{path: a, url: "http://a"}`, "must end in .json"},
+		"header":        {`{path: a.json, url: "http://a", headers: [{name: "A: b"}]}`, "invalid header name"},
+		"same path":     {`{path: a.json, url: "http://a"}, {path: ./a.json, url: "http://a"}`, "used twice"},
+		"unknown field": {`{path: a.json, gnetId: 1}`, "unknown field"},
+	} {
+		t.Run("dashboard/"+name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := Parse([]byte(`{provisioners: [{type: dashboards, dashboards: [`+tt.yaml+`]}]}`), "default")
+			require.ErrorContains(t, err, tt.want)
+		})
+	}
+
+	_, err := Parse([]byte(`{provisioners: [{type: dashboards, resource: none, dashboards: [`+
+		`{path: a.json, grafanaCom: {id: 1, revision: 2}}]}]}`), "")
+	require.NoError(t, err)
+
+	cfg, err := Parse([]byte(`{provisioners: [{type: dashboards}]}`), "default")
+	require.NoError(t, err)
+	assert.Equal(t, TargetAPI, cfg.Provisioners[0].Target)
+	assert.False(t, cfg.Provisioners[0].WritesFiles())
+	assert.Equal(t, "grafana_dashboard", cfg.Provisioners[0].LabelSelector)
+	assert.Empty(t, cfg.Provisioners[0].Folder)
+
+	_, err = Parse([]byte(`{provisioners: [{type: dashboards}]}`), "")
 	require.ErrorContains(t, err, "namespace of the pod is unknown")
 }
 
@@ -106,6 +145,7 @@ func TestLoad(t *testing.T) {
 	cfg, err := Load(path, "default")
 	require.NoError(t, err)
 	assert.Equal(t, []Resource{ResourceConfigMap}, cfg.Provisioners[0].Resource.Kinds())
+	assert.Empty(t, ResourceNone.Kinds())
 }
 
 func TestParseName(t *testing.T) {

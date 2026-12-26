@@ -1,11 +1,21 @@
 grafana:
   tokenFile: /kube/token
   tokenHeader: X-JWT-Assertion
+downloads:
+  # The certificate of k3s.
+  insecureSkipVerify: true
 provisioners:
   - type: datasources
   - type: alerting
   - type: dashboards
+    dashboards:
+      - path: default/download.json
+        url: https://k3s:6443/static/e2e/download.json
+        title: Downloaded
+        inputs: {DS_PROMETHEUS: e2e}
+  - type: dashboards
     name: dashboard-files
+    target: files
     labelSelector: grafana_dashboard_file
   - type: manifests
     resources:
