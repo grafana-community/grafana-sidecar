@@ -64,8 +64,7 @@ type API interface {
 // Manifests applies Grafana API objects found in resources. Objects it created
 // are deleted again when their manifest disappears; others are left alone.
 type Manifests struct {
-	cfg *config.Provisioner
-	// namespace is that of the organization in the API of Grafana.
+	cfg       *config.Provisioner
 	namespace string
 	grafana   API
 	logger    *slog.Logger
@@ -76,6 +75,8 @@ type Manifests struct {
 	// complete is false if a manifest is invalid. It might belong to an existing
 	// object then, so nothing is deleted.
 	complete bool
+
+	applied map[string]applied
 
 	// fieldValidation is sent with every change.
 	fieldValidation string
@@ -88,7 +89,7 @@ type manifestSource struct {
 
 // NewManifests creates a Manifests provisioner.
 func NewManifests(cfg *config.Provisioner, api API, logger *slog.Logger) *Manifests {
-	return &Manifests{cfg: cfg, namespace: "default", grafana: api, logger: logger}
+	return &Manifests{cfg: cfg, namespace: cfg.Organization.Namespace(), grafana: api, logger: logger, applied: map[string]applied{}}
 }
 
 // Stage parses all manifests. Invalid ones are logged and skipped. If a resource
@@ -321,17 +322,19 @@ func (m *Manifests) apply(
 		return false, err
 	}
 
-	if upToDate(existing, desired) {
+	if m.unchanged(existing, desired) {
 		return false, nil
 	}
 
-	if !m.owns(existing) {
+	if !m.owns(gvk.GroupKind(), existing) && ownershipOf(gvk.GroupKind()) != ownedByName {
 		logger.Warn("Taking over an object that was not created by this provisioner")
 	}
 
 	if _, err := client.Update(ctx, desired, metav1.UpdateOptions{FieldValidation: m.fieldValidation}); err != nil {
 		return false, err
 	}
+
+	m.remember(ctx, client, desired)
 
 	logger.Info("Updated object")
 
@@ -351,7 +354,14 @@ func (m *Manifests) create(
 		return err
 	}
 
+	m.remember(ctx, client, desired)
 	logger.Info("Created object")
+
+	kind := manifest.GroupVersionKind().GroupKind()
+	if ownershipOf(kind) == ownedByName && !m.owns(kind, desired) {
+		logger.Warn("This object won't be deleted together with its manifest, because its name lacks the prefix",
+			"prefix", m.namePrefix())
+	}
 
 	return nil
 }
@@ -409,6 +419,7 @@ func (m *Manifests) desired(manifest, existing *unstructured.Unstructured, sum s
 	marks := m.marks(sum, secureSum)
 	maps.Copy(lbls, marks.GetLabels())
 	maps.Copy(annotations, marks.GetAnnotations())
+	m.mark(manifest.GroupVersionKind().GroupKind(), annotations)
 
 	desired.SetLabels(lbls)
 	desired.SetAnnotations(annotations)
@@ -518,7 +529,12 @@ func (m *Manifests) prune(ctx context.Context, r config.GroupKind) (bool, error)
 		return false, err
 	}
 
-	items, err := m.listMetadata(ctx, *gvr, m.selector().String())
+	selector := ""
+	if ownershipOf(kind) == ownedByLabel {
+		selector = m.selector().String()
+	}
+
+	items, err := m.listMetadata(ctx, *gvr, selector)
 	if kind == connectionKind && apierrors.IsForbidden(err) && !m.usesConnections() {
 		// Repositories that use an access token work without this permission.
 		m.logger.Warn("Not looking for old connections, because Grafana denied listing them", "error", err)
@@ -534,7 +550,7 @@ func (m *Manifests) prune(ctx context.Context, r config.GroupKind) (bool, error)
 	for i := range items {
 		item := &items[i]
 		// Don't rely on the server for the decision to delete something.
-		if m.owns(item) && m.manifests[kind][item.GetName()] == nil &&
+		if m.owns(kind, item) && m.manifests[kind][item.GetName()] == nil &&
 			item.GetDeletionTimestamp() == nil {
 			stale = append(stale, item.GetName())
 		}

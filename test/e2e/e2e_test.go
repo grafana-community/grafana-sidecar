@@ -25,8 +25,10 @@ const (
 	timeout = time.Minute
 	tick    = 250 * time.Millisecond
 
-	folders = "/apis/folder.grafana.app/v1/namespaces/default/folders/"
-	gitSync = "/apis/provisioning.grafana.app/v0alpha1/namespaces/default/"
+	folders       = "/apis/folder.grafana.app/v1/namespaces/default/folders/"
+	gitSync       = "/apis/provisioning.grafana.app/v0alpha1/namespaces/default/"
+	notifications = "/apis/notifications.alerting.grafana.app/v1beta1/namespaces/default/"
+	alertRule     = "/apis/rules.alerting.grafana.app/v1beta1/namespaces/default/alertrules/e2e-rule"
 )
 
 func configMap(name, label, key, content string) *corev1.ConfigMap {
@@ -104,6 +106,7 @@ func createObjects(t *testing.T, client kubernetes.Interface) {
 			"panels": [{"id": 1, "type": "timeseries", "title": "Panel", "datasource": "E2E"}]}`),
 		compressed(t, configMap("gz", "grafana_dashboard", "gz.json", dashboard("gz"))),
 		configMap("file", "grafana_dashboard_file", "file.json", dashboard("file")),
+		configMap("org", "grafana_dashboard_org", "org.json", dashboard("org")),
 		configMap("contact-point", "grafana_alert", "contact-point.yaml", readFile(t, "contact-point.yaml")),
 		configMap("folder", "grafana_manifest", "folder.yaml",
 			"{apiVersion: folder.grafana.app/v1, kind: Folder, metadata: {name: e2e}, spec: {title: E2E}}"),
@@ -119,6 +122,7 @@ func createObjects(t *testing.T, client kubernetes.Interface) {
 
 	for _, s := range []*corev1.Secret{
 		secret("datasource", "grafana_datasource", "datasource.yaml", readFile(t, "datasource.yaml")),
+		secret("alerting", "grafana_alert_api", "alerting.yaml", readFile(t, "alerting.yaml")),
 		secret("git-sync", "grafana_repository", "git-sync.yaml",
 			strings.ReplaceAll(readFile(t, "git-sync.yaml"), "PRIVATE_KEY", privateKey)),
 	} {
@@ -160,7 +164,8 @@ func (p *pod) eventuallyReloads(t *testing.T, provisioner string, count int) {
 }
 
 // TestSidecar has one environment for all cases, because starting it takes the
-// most time. The cases use different objects.
+// most time. The cases use different objects, but the last one restarts the
+// sidecar.
 func TestSidecar(t *testing.T) {
 	p := startPod(t)
 
@@ -204,6 +209,16 @@ func TestSidecar(t *testing.T) {
 		p.eventuallyGone(t, "/api/dashboards/uid/api")
 	})
 
+	t.Run("organization", func(t *testing.T) {
+		// Until now, Grafana refused the dashboards for it.
+		status, body := request(t, http.MethodPost, p.grafanaURL+"/api/orgs", `{"name": "Second"}`)
+		require.Equal(t, http.StatusOK, status, body)
+		require.Contains(t, body, `"orgId":2`)
+
+		p.eventually(t, "/apis/dashboard.grafana.app/v1/namespaces/org-2/dashboards/org", `"title":"Title of org"`)
+		p.eventuallyGone(t, "/api/dashboards/uid/org")
+	})
+
 	t.Run("manifests", func(t *testing.T) {
 		p.eventually(t, folders+"e2e")
 		p.deleteConfigMap(t, "folder")
@@ -226,5 +241,35 @@ func TestSidecar(t *testing.T) {
 		status, body = request(t, http.MethodDelete, p.grafanaURL+gitSync+"repositories/other", "")
 		require.Equal(t, http.StatusOK, status, body)
 		p.eventuallyGone(t, gitSync+"connections/e2e")
+	})
+
+	t.Run("alerting objects", func(t *testing.T) {
+		objects := []string{
+			alertRule,
+			notifications + "routingtrees/alerting-api-tree",
+			notifications + "receivers/alerting-api-receiver",
+			notifications + "timeintervals/alerting-api-weekend",
+			notifications + "templategroups/alerting-api-template",
+			notifications + "inhibitionrules/alerting-api-inhibition",
+		}
+		for _, path := range objects {
+			p.eventually(t, path)
+		}
+
+		// Several syncs later, it is still the first version.
+		time.Sleep(4 * time.Second)
+		p.eventually(t, alertRule, `"resourceVersion":"1"`)
+
+		// What is deleted while the sidecar is down has to go as well.
+		stop := 10 * time.Second
+		require.NoError(t, p.sidecar.Stop(t.Context(), &stop))
+		require.NoError(t, p.client.CoreV1().Secrets(namespace).Delete(t.Context(), "alerting", metav1.DeleteOptions{}))
+		require.NoError(t, p.sidecar.Start(t.Context()))
+
+		for _, path := range objects {
+			p.eventuallyGone(t, path)
+		}
+
+		p.eventually(t, "/api/v1/provisioning/contact-points", `"name":"e2e"`)
 	})
 }

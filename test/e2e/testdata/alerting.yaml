@@ -1,0 +1,63 @@
+# The rule comes first to test the order.
+apiVersion: rules.alerting.grafana.app/v1beta1
+kind: AlertRule
+metadata:
+  name: e2e-rule
+  annotations: {grafana.app/folder: e2e-alerting}
+spec:
+  title: E2E rule
+  trigger: {interval: 1m}
+  for: 1m
+  noDataState: NoData
+  execErrState: Error
+  notificationSettings:
+    type: SimplifiedRouting
+    receiver: E2E receiver
+    muteTimeIntervals: [E2E weekend]
+  expressions:
+    A:
+      source: true
+      datasourceUID: __expr__
+      model: {type: math, expression: 1 > 0, refId: A, datasource: {type: __expr__, uid: __expr__}}
+---
+apiVersion: folder.grafana.app/v1
+kind: Folder
+metadata: {name: e2e-alerting}
+spec: {title: E2E alerting}
+---
+apiVersion: notifications.alerting.grafana.app/v1beta1
+kind: RoutingTree
+metadata: {name: alerting-api-tree}
+spec:
+  defaults: {receiver: E2E receiver, group_by: [alertname]}
+  routes: []
+---
+apiVersion: notifications.alerting.grafana.app/v1beta1
+kind: Receiver
+metadata: {name: alerting-api-receiver}
+spec:
+  title: E2E receiver
+  integrations:
+    - type: webhook
+      version: v1
+      settings: {url: http://example.invalid, username: user, password: secret}
+---
+apiVersion: notifications.alerting.grafana.app/v1beta1
+kind: TimeInterval
+metadata: {name: alerting-api-weekend}
+spec:
+  name: E2E weekend
+  time_intervals: [{weekdays: [saturday, sunday]}]
+---
+apiVersion: notifications.alerting.grafana.app/v1beta1
+kind: TemplateGroup
+metadata: {name: alerting-api-template}
+spec: {title: E2E template, kind: grafana, content: '{{ define "e2e" }}e2e{{ end }}'}
+---
+apiVersion: notifications.alerting.grafana.app/v1beta1
+kind: InhibitionRule
+metadata: {name: alerting-api-inhibition}
+spec:
+  source_matchers: [{type: "=", label: severity, value: critical}]
+  target_matchers: [{type: "=", label: severity, value: warning}]
+  equal: [cluster]

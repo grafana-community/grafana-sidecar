@@ -75,6 +75,8 @@ func TestParseErrors(t *testing.T) {
 		"unknown target":     {`{provisioners: [{type: dashboards, target: x}]}`, `target "x" is not supported`},
 		"other target":       {`{provisioners: [{type: datasources, target: api}]}`, "not supported for type datasources"},
 		"mode for the API":   {`{provisioners: [{type: dashboards, fileMode: "0644"}]}`, "file settings"},
+		"files in an org":    {`{provisioners: [{type: alerting, organization: {id: 2}}]}`, "use the orgId in the files"},
+		"bad org":            {`{provisioners: [{type: dashboards, organization: {id: -1}}]}`, "must be positive"},
 		"nothing to do":      {`{provisioners: [{type: dashboards, resource: none}]}`, "needs a list of dashboards"},
 		"other dashboards":   {`{provisioners: [{type: alerting, dashboards: [{}]}]}`, "not supported for type alerting"},
 		"no notifiers":       {`{provisioners: [{type: notifiers}]}`, `unknown type "notifiers"`},
@@ -127,6 +129,13 @@ func TestParseErrors(t *testing.T) {
 	assert.False(t, cfg.Provisioners[0].WritesFiles())
 	assert.Equal(t, "grafana_dashboard", cfg.Provisioners[0].LabelSelector)
 	assert.Empty(t, cfg.Provisioners[0].Folder)
+
+	cfg, err = Parse([]byte(`{provisioners: [{type: alerting}, {type: alerting, name: api, target: api}]}`), "default")
+	require.NoError(t, err)
+	assert.True(t, cfg.Provisioners[0].WritesFiles())
+	assert.False(t, cfg.Provisioners[1].WritesFiles())
+	assert.Equal(t, "default", cfg.Provisioners[1].Organization.Namespace())
+	assert.Equal(t, alertingResources, cfg.Provisioners[1].Resources)
 
 	_, err = Parse([]byte(`{provisioners: [{type: dashboards}]}`), "")
 	require.ErrorContains(t, err, "namespace of the pod is unknown")
