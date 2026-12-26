@@ -143,7 +143,7 @@ func TestSourcesByName(t *testing.T) {
 		&corev1.ConfigMap{ObjectMeta: objectMeta("a", "y", 0)},
 	)
 
-	p := provisioner(t, ", method: poll, names: [configmap/x, b/secret/x, missing]")
+	p := provisioner(t, ", namespaces: [a, b], method: poll, names: [configmap/x, b/secret/x, missing]")
 
 	sources, err := NewSources(client, p, slog.New(slog.DiscardHandler), func() {}, func() {})
 	require.NoError(t, err)

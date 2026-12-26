@@ -79,7 +79,7 @@ Settings of every provisioner:
 | `labelSelector` | depends on the type           | Any Kubernetes label selector, such as `grafana_dashboard` or `team in (a, b)`. |
 | `resource`      | `both`                        | `configmap`, `secret` or `both`. `secret` for repositories. Dashboards also allow `none`. |
 | `namespaces`    | the namespace of the pod      | List of namespaces, or `[ALL]`.                                                 |
-| `names`         | `[]`                          | Read only these resources, given as `[[namespace/]kind/]name`. Replaces the label selector. |
+| `names`         | `[]`                          | Read only these resources, given as `[[namespace/]kind/]name`. Replaces the label selector. They have to fit to `namespaces` and `resource`. |
 | `method`        | `watch`                       | `poll` lists the resources periodically instead.                                |
 | `pollInterval`  | `1m`                          |                                                                                 |
 
@@ -99,7 +99,7 @@ Settings of every provisioner:
 |----------------------|--------------------------------|------------------------------------------------------------------------|
 | `folder`             | see above                      | Where files are written.                                               |
 | `folderAnnotation`   | `k8s-sidecar-target-directory` | Annotation of a resource with another folder, relative to `folder` or absolute. |
-| `additionalFolders`  | `[]`                           | Folders outside of `folder` that the annotation may use.               |
+| `additionalFolders`  | `[]`                           | Folders outside of `folder` that the annotation may use. Created if they are missing. |
 | `folderPerNamespace` | `false`                        | Put files into a subfolder named after the namespace.                  |
 | `uniqueFilenames`    | `false`                        | Name files `namespace_<namespace>.<kind>_<name>.<key>`.                |
 | `fileMode`           | `"0644"`                       |                                                                        |
@@ -140,7 +140,9 @@ provisioners:
 | `prune`              | `true`                         | Delete dashboards whose source was removed.                            |
 | `resyncInterval`     | `10m`                          | How often to look for dashboards that somebody else changed or deleted. |
 
-- Folders are found by their titles and created if they are missing. They are never deleted.
+- Folders are found by their titles and created if they are missing. They are never deleted. If several folders have the
+  same title, the oldest one is used.
+- The folder `General` is the top level, as in Grafana.
 - A dashboard without a `uid` gets one that depends on where it comes from.
 - Grafana shows the dashboards as provisioned and rejects changes in the UI.
 - If a dashboard becomes invalid or can't be downloaded, the last version stays in Grafana.
@@ -181,7 +183,8 @@ provisioners:
 | `datasource` | Replaces every data source that is given by name, but not those given by type and UID. Only for classic dashboards, use `inputs` with the V2 schema. |
 | `inputs`     | Values for placeholders such as `${DS_PROMETHEUS}` or `$DS_PROMETHEUS`.                                |
 
-`url` and `headers` can contain `$__file{<path>}` and `$__env{<name>}`, as in the configuration of Grafana. If a download
+`url` and `headers` can contain `$__file{<path>}`, `$__env{<name>}` and `${<name>}`, as in the configuration of Grafana.
+It is an error if the variable is not set. If a download
 fails or doesn't return a dashboard, the last version is kept and the download is repeated.
 
 With `resource: none`, the provisioner doesn't read ConfigMaps and Secrets and needs no access to the Kubernetes API.
@@ -270,7 +273,11 @@ provisioners:
 - Objects that were not created by the provisioner are never deleted. An object with the name of a manifest is taken over.
 - Nothing is deleted while any manifest is invalid or could not be applied.
 - Changes made in the Grafana UI are kept until the manifest changes.
-- `secure` values are only sent after they changed. A checksum of them is stored in an annotation of the object.
+- `secure` values are only sent after they changed. A checksum of them is stored in an annotation of the object. Values
+  that are removed from the manifest are also removed in Grafana.
+- An object without the annotation `grafana.app/folder` is at the top level.
+- Objects exported from Grafana can be used as manifests. Fields that only Grafana sets, such as `uid`, are ignored.
+- Manifests are applied before alerting and dashboards, which can use their folders.
 
 #### Alerting through the API
 
@@ -301,7 +308,9 @@ It handles `Folder`, `TemplateGroup`, `TimeInterval`, `Receiver`, `InhibitionRul
 
 - **Names:** Grafana doesn't store who created notification objects. The sidecar therefore only deletes those with a name
   that starts with the name of the provisioner and a dash, such as `alerting-weekends`. Others are applied, but never
-  deleted. Don't use this prefix for objects of your own. Rules, rule sequences and folders can have any name.
+  deleted. Don't use this prefix for objects of your own. If several provisioners handle notification objects of an
+  organization, no name may start with the name of another one and a dash. Rules, rule sequences and folders can have
+  any name.
 - Grafana shows the objects as provisioned and rejects changes in the UI.
 - The default notification policy is the `RoutingTree` with the name `user-defined`. It keeps its last state when the
   manifest is gone.
@@ -337,6 +346,8 @@ Give the sidecar the same variables as Grafana. There are three ways to set them
 - The distroless images of Grafana ignore variables that end in `__FILE`, and start with the password `admin`. Use
   `$__file{<path>}` there. It works with all images.
 - Mount the Secret into both containers, but not with `subPath`, because Kubernetes doesn't update such files.
+- The password can contain `${<name>}` and `$__env{<name>}`, which Grafana replaces with an environment variable. The
+  sidecar needs this variable, too. If it is missing, the password is not changed.
 - The sidecar first tries to log in with the password, and changes it only if that fails. A change logs the user out
   everywhere.
 - It does so when it starts, when a file changes and when Grafana is back after an outage. A password that was changed in
@@ -346,7 +357,8 @@ Give the sidecar the same variables as Grafana. There are three ways to set them
   this needs a server admin.
 - Grafana refuses the change if the login form is disabled, or if the user comes from an external login such as LDAP.
 - Grafana answers with "Failed to update user password" if the password is shorter than four characters or doesn't match
-  its password policy.
+  its password policy. The same happens if the password is right, but Grafana blocks the user for some minutes after
+  failed logins. The sidecar then tries to log in again after six minutes.
 
 ### Organizations
 
@@ -519,7 +531,8 @@ containers:
 ```
 
 - The init container writes all files and exits, so Grafana starts with them. It skips everything that goes to the API of
-  Grafana, and never contacts Grafana. If something can't be read or written, it fails, and Kubernetes starts it again.
+  Grafana, and never contacts Grafana. If something can't be read within a minute or can't be written, it fails, and
+  Kubernetes starts it again. A failed download is only logged.
 - The normal container continues with the state in the volumes. It only reloads Grafana for files that have changed since
   the init container ran, and it applies what goes to the API as soon as Grafana is up.
 

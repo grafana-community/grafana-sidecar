@@ -34,6 +34,9 @@ const (
 	// objects at the top level.
 	folderAnnotation = grafanaPrefix + "folder"
 
+	// generalFolder is the title that Grafana gives the top level.
+	generalFolder = "General"
+
 	// sourceAnnotation is where the dashboard comes from. A dashboard is kept
 	// while its source can't be read.
 	sourceAnnotation = "grafana-sidecar/source"
@@ -378,7 +381,12 @@ func (d *Dashboards) Publish(ctx context.Context) (bool, error) {
 				continue
 			}
 
-			if err := client.Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			err := client.Delete(ctx, name, metav1.DeleteOptions{})
+			if isFatal(err) {
+				return changed, err
+			}
+
+			if err != nil && !apierrors.IsNotFound(err) {
 				errs = append(errs, fmt.Errorf("delete dashboard %s: %w", name, err))
 				continue
 			}
@@ -594,8 +602,11 @@ func (d *Dashboards) loadFolders(ctx context.Context) (*folderTree, error) {
 
 	tree := &folderTree{client: client, owner: d, uids: make(map[folderKey]string, len(items))}
 
-	// Titles are not unique, so make sure that it is always the same folder.
-	slices.SortFunc(items, func(a, b unstructured.Unstructured) int { return strings.Compare(a.GetName(), b.GetName()) })
+	// Titles are not unique. The oldest folder wins, so that the dashboards don't
+	// move if somebody creates another one.
+	slices.SortFunc(items, func(a, b unstructured.Unstructured) int {
+		return cmp.Or(a.GetCreationTimestamp().Compare(b.GetCreationTimestamp().Time), strings.Compare(a.GetName(), b.GetName()))
+	})
 
 	for i := range items {
 		title, _, _ := unstructured.NestedString(items[i].Object, "spec", "title") //nolint:errcheck // Same as a missing title.
@@ -615,6 +626,11 @@ func (t *folderTree) ensure(ctx context.Context, folder string) (string, error) 
 	parent := ""
 
 	for title := range strings.SplitSeq(folder, "/") {
+		// Grafana reserves this title for the top level.
+		if parent == "" && strings.EqualFold(title, generalFolder) {
+			continue
+		}
+
 		key := folderKey{parent: parent, title: title}
 
 		uid, ok := t.uids[key]

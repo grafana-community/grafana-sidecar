@@ -4,12 +4,15 @@ package sidecar
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/grafana-community/grafana-sidecar/internal/files"
 	"github.com/grafana-community/grafana-sidecar/internal/grafana"
 	"github.com/grafana-community/grafana-sidecar/internal/kube"
 	"github.com/grafana-community/grafana-sidecar/internal/provision"
@@ -27,6 +30,8 @@ const (
 	// that they are handled in order.
 	initialWait  = 10 * time.Second
 	syncedPeriod = 50 * time.Millisecond
+	// onceWait is how long RunOnce lets requests to Kubernetes fail.
+	onceWait = time.Minute
 
 	checkInterval = 3 * time.Second
 	checkTimeout  = 5 * time.Second
@@ -81,7 +86,11 @@ type unit struct {
 	retryAt  time.Time
 	backoff  time.Duration
 	resyncAt time.Time
-	restage  bool
+	// stageErr is the result of the last Stage, which is repeated after an error.
+	stageErr error
+
+	// readFailed is set if a request to Kubernetes has failed.
+	readFailed atomic.Bool
 
 	mu         sync.Mutex
 	synced     bool
@@ -113,7 +122,10 @@ func (e *Engine) Add(
 			u.markDirty(time.Now())
 			e.notify()
 		},
-		func() { e.metrics.kubeErrors.WithLabelValues(name).Inc() },
+		func() {
+			u.readFailed.Store(true)
+			e.metrics.kubeErrors.WithLabelValues(name).Inc()
+		},
 	)
 	if err != nil {
 		return err
@@ -173,11 +185,7 @@ func (e *Engine) notify() {
 // It doesn't wait for Grafana, which may in turn wait for the sidecar.
 func (e *Engine) Ready() bool {
 	for _, u := range e.units {
-		u.mu.Lock()
-		staged := u.staged
-		u.mu.Unlock()
-
-		if !staged {
+		if !u.isStaged() {
 			return false
 		}
 	}
@@ -215,7 +223,8 @@ func (e *Engine) Run(ctx context.Context) {
 	}
 }
 
-// RunOnce syncs all provisioners once. It is meant for init containers.
+// RunOnce syncs all provisioners once. It is meant for init containers, so it
+// fails if something can't be read or written. A failed download is no error.
 func (e *Engine) RunOnce(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 
@@ -225,19 +234,34 @@ func (e *Engine) RunOnce(ctx context.Context) error {
 		stop()
 	}()
 
-	e.waitForSync(ctx, 0)
+	for !e.allSynced() {
+		e.waitForSync(ctx, onceWait)
+
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		for _, u := range e.units {
+			if !u.isSynced() && u.readFailed.Load() {
+				return fmt.Errorf("provisioner %s can't read from Kubernetes, see the log for details", u.name)
+			}
+		}
+	}
+
+	e.round(ctx, time.Now())
 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	e.round(ctx, time.Now())
-
-	if !e.Ready() {
-		return errors.New("not all provisioners could be synced, see the log for details")
+	for _, u := range e.units {
+		var pathErr *files.PathError
+		if errors.As(u.stageErr, &pathErr) || !u.isStaged() {
+			return fmt.Errorf("provisioner %s could not be synced: %w", u.name, u.stageErr)
+		}
 	}
 
-	return ctx.Err()
+	return nil
 }
 
 // start reads from Kubernetes in the background. The returned function waits
@@ -270,12 +294,9 @@ func (e *Engine) start(ctx context.Context) func() {
 }
 
 // waitForSync waits until everything was read from Kubernetes once, at most
-// for the given time if it is not 0.
+// for the given time.
 func (e *Engine) waitForSync(ctx context.Context, timeout time.Duration) {
-	var timer <-chan time.Time
-	if timeout > 0 {
-		timer = time.After(timeout)
-	}
+	timer := time.After(timeout)
 
 	for !e.allSynced() {
 		select {
@@ -290,11 +311,7 @@ func (e *Engine) waitForSync(ctx context.Context, timeout time.Duration) {
 
 func (e *Engine) allSynced() bool {
 	for _, u := range e.units {
-		u.mu.Lock()
-		synced := u.synced
-		u.mu.Unlock()
-
-		if !synced {
+		if !u.isSynced() {
 			return false
 		}
 	}
@@ -312,20 +329,26 @@ func (e *Engine) round(ctx context.Context, now time.Time) time.Time {
 		}
 	}
 
-	stageErrs := make([]error, len(due))
-	for i, u := range due {
+	for _, u := range due {
 		// If only Grafana failed, the last stage is still good.
 		if u.needsStage(now) {
-			stageErrs[i] = e.stage(ctx, u)
+			u.stageErr = e.stage(ctx, u)
+			// Not postponed by failures of Grafana, because Stage also refreshes
+			// downloads.
+			u.resyncAt = time.Time{}
+
+			if resync := u.provisioner.Resync(); resync > 0 {
+				u.resyncAt = time.Now().Add(resync)
+			}
 		}
 	}
 
-	for i, u := range due {
+	for _, u := range due {
 		if ctx.Err() != nil {
 			return time.Time{}
 		}
 
-		e.finish(u, stageErrs[i], e.publish(ctx, u))
+		e.finish(u, e.publish(ctx, u))
 	}
 
 	if !time.Now().Before(e.blockedUntil) {
@@ -407,17 +430,10 @@ func (e *Engine) block(limit time.Duration) {
 // been logged.
 var errBlocked = errors.New("grafana can't be used")
 
-func (e *Engine) finish(u *unit, stageErr, publishErr error) {
+func (e *Engine) finish(u *unit, publishErr error) {
 	now := time.Now()
 
-	u.restage = stageErr != nil
-
-	u.resyncAt = time.Time{}
-	if resync := u.provisioner.Resync(); resync > 0 {
-		u.resyncAt = now.Add(resync)
-	}
-
-	if stageErr == nil && publishErr == nil {
+	if u.stageErr == nil && publishErr == nil {
 		u.retryAt, u.backoff = time.Time{}, 0
 
 		e.metrics.lastSuccess.WithLabelValues(u.name).Set(float64(now.Unix()))
@@ -451,6 +467,20 @@ func (e *Engine) next() time.Time {
 	return next
 }
 
+func (u *unit) isSynced() bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	return u.synced
+}
+
+func (u *unit) isStaged() bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	return u.staged
+}
+
 func (u *unit) markDirty(now time.Time) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -472,7 +502,7 @@ func (u *unit) needsStage(now time.Time) bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 
-	return !u.staged || u.restage || !u.firstDirty.IsZero() || (!u.resyncAt.IsZero() && !u.resyncAt.After(now))
+	return !u.staged || u.stageErr != nil || !u.firstDirty.IsZero() || (!u.resyncAt.IsZero() && !u.resyncAt.After(now))
 }
 
 func (u *unit) dueAt(debounce, maxDelay time.Duration) (time.Time, bool) {

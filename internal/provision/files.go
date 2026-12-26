@@ -41,7 +41,9 @@ type Files struct {
 	dashboards map[string]download.Request
 	objects    objectCache[[]file]
 	refresh    bool
-	skipReload bool
+	// skipInitial is set until the first successful Stage, if Grafana only starts
+	// after it and reads the files anyway.
+	skipInitial bool
 }
 
 // NewFiles creates a Files provisioner. Without a Reloader, Grafana is assumed
@@ -84,7 +86,7 @@ func NewFiles(
 		dashboards: dashboards,
 		// If there is a state already, Grafana may have started with it, so
 		// changes since then need a reload even if this is the first sync.
-		skipReload: grafana == nil || !*cfg.Reload.Enabled || (!*cfg.Reload.Initial && target.Fresh()),
+		skipInitial: !*cfg.Reload.Initial && target.Fresh(),
 	}, nil
 }
 
@@ -181,6 +183,16 @@ func (f *Files) Stage(ctx context.Context, objects []kube.Object) error {
 		errs = append(errs, err)
 
 		f.reportFiles(pathErr, wanted)
+	}
+
+	// Not left to Publish, which may only run after Grafana has started. Changes
+	// from then on need a reload.
+	if f.skipInitial {
+		if err := f.target.SetReloaded(); err != nil {
+			return err
+		}
+
+		f.skipInitial = false
 	}
 
 	if len(errs) > 0 {
@@ -312,7 +324,7 @@ func (f *Files) Publish(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 
-	reload := !f.skipReload
+	reload := f.grafana != nil && *f.cfg.Reload.Enabled
 	if reload {
 		if err := f.grafana.Reload(ctx, f.cfg.Reload.Path); err != nil {
 			return false, fmt.Errorf("reload Grafana: %w", err)
@@ -321,13 +333,7 @@ func (f *Files) Publish(ctx context.Context) (bool, error) {
 		f.logger.Info("Reloaded Grafana")
 	}
 
-	if err := f.target.SetReloaded(); err != nil {
-		return reload, err
-	}
-
-	f.skipReload = f.grafana == nil || !*f.cfg.Reload.Enabled
-
-	return reload, nil
+	return reload, f.target.SetReloaded()
 }
 
 // Resync returns how often Stage and Publish should run without a change.
