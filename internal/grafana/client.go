@@ -1,0 +1,171 @@
+// Package grafana talks to the HTTP API of Grafana.
+package grafana
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+
+	"github.com/grafana-community/grafana-sidecar/internal/config"
+	"github.com/grafana-community/grafana-sidecar/internal/secretfile"
+)
+
+const maxErrorBody = 1024
+
+// ErrUnauthorized means that Grafana rejected the credentials. Retrying soon is
+// harmful, because Grafana locks the user after a few failed logins.
+var ErrUnauthorized = errors.New("grafana rejected the username or password")
+
+// ErrTokenRejected means that Grafana rejected a token. This can't lock a user,
+// and a token file is replaced before the token expires.
+var ErrTokenRejected = errors.New("grafana rejected the token")
+
+// ErrUnavailable means that Grafana could not be reached at all, for example
+// because it is still starting.
+var ErrUnavailable = errors.New("grafana is not reachable")
+
+// StatusError is an unexpected response.
+type StatusError struct {
+	Code   int
+	Status string
+	Body   string
+}
+
+func (e *StatusError) Error() string {
+	return strings.TrimSpace(fmt.Sprintf("unexpected status %s: %s", e.Status, e.Body))
+}
+
+func oneLine(body []byte) string { return strings.Join(strings.Fields(string(body)), " ") }
+
+// Client is a client for one Grafana instance.
+type Client struct {
+	baseURL string
+	http    *http.Client
+}
+
+// NewClient creates a Client.
+func NewClient(cfg *config.Grafana) (*Client, error) {
+	tlsConfig := &tls.Config{InsecureSkipVerify: cfg.InsecureSkipVerify} //nolint:gosec // Explicitly configured.
+
+	if cfg.CAFile != "" {
+		pem, err := os.ReadFile(cfg.CAFile)
+		if err != nil {
+			return nil, fmt.Errorf("read Grafana CA: %w", err)
+		}
+
+		tlsConfig.RootCAs = x509.NewCertPool()
+		if !tlsConfig.RootCAs.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("no certificate found in %s", cfg.CAFile)
+		}
+	}
+
+	transport := http.DefaultTransport.(*http.Transport).Clone() //nolint:errcheck,forcetypeassert // Always true.
+	transport.TLSClientConfig = tlsConfig
+
+	// A redirect could send the credentials somewhere else.
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	httpClient := &http.Client{
+		Timeout: cfg.Timeout.Duration, Transport: &authTransport{cfg: cfg, next: transport}, CheckRedirect: noRedirect,
+	}
+	return &Client{baseURL: strings.TrimRight(cfg.URL, "/"), http: httpClient}, nil
+}
+
+type authTransport struct {
+	cfg  *config.Grafana
+	next http.RoundTripper
+}
+
+func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	req = req.Clone(req.Context())
+	req.Header.Set("User-Agent", "grafana-sidecar")
+
+	token, err := secretfile.Lookup(t.cfg.TokenFile, "GRAFANA_API_TOKEN")
+	if err != nil {
+		return nil, err
+	}
+
+	if token != "" {
+		if strings.EqualFold(t.cfg.TokenHeader, "Authorization") {
+			token = "Bearer " + token
+		}
+
+		req.Header.Set(t.cfg.TokenHeader, token)
+
+		return t.send(req, ErrTokenRejected)
+	}
+
+	username, err := secretfile.Lookup(t.cfg.UsernameFile, "GRAFANA_API_USERNAME")
+	if err != nil {
+		return nil, err
+	}
+
+	password, err := secretfile.Lookup(t.cfg.PasswordFile, "GRAFANA_API_PASSWORD")
+	if err != nil {
+		return nil, err
+	}
+
+	if username != "" && password != "" {
+		req.SetBasicAuth(username, password)
+	}
+
+	return t.send(req, ErrUnauthorized)
+}
+
+// send marks connection errors, but not timeouts of requests that take long.
+func (t *authTransport) send(req *http.Request, unauthorized error) (*http.Response, error) {
+	res, err := t.next.RoundTrip(req)
+	if err == nil && res.StatusCode == http.StatusUnauthorized {
+		// An error, so that it looks the same to all users of the client.
+		defer func() { _ = res.Body.Close() }()
+
+		body, _ := io.ReadAll(io.LimitReader(res.Body, maxErrorBody)) //nolint:errcheck // Only for the message.
+
+		return nil, fmt.Errorf("%w: %s", unauthorized, oneLine(body))
+	}
+
+	if err == nil || req.Context().Err() != nil {
+		return res, err
+	}
+
+	return res, fmt.Errorf("%w: %w", ErrUnavailable, err)
+}
+
+// Reload makes Grafana read provisioning files again. Grafana answers after it
+// has applied them.
+func (c *Client) Reload(ctx context.Context, path string) error {
+	return c.do(ctx, http.MethodPost, path)
+}
+
+func (c *Client) do(ctx context.Context, method, path string) error {
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, http.NoBody)
+	if err != nil {
+		return fmt.Errorf("create request: %w", err)
+	}
+
+	req.Header.Set("Accept", "application/json")
+
+	res, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = res.Body.Close() }()
+
+	if res.StatusCode < 200 || res.StatusCode > 299 {
+		body, _ := io.ReadAll(io.LimitReader(res.Body, maxErrorBody)) //nolint:errcheck // Only for the message.
+
+		return fmt.Errorf("%s %s: %w", method, path, &StatusError{
+			Code: res.StatusCode, Status: res.Status, Body: oneLine(body),
+		})
+	}
+
+	_, _ = io.Copy(io.Discard, res.Body) //nolint:errcheck // Lets the connection be reused.
+
+	return nil
+}

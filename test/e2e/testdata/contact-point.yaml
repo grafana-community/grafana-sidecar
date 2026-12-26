@@ -1,0 +1,9 @@
+apiVersion: 1
+contactPoints:
+  - orgId: 1
+    name: e2e
+    receivers:
+      - uid: e2e
+        type: webhook
+        settings:
+          url: http://example.invalid
