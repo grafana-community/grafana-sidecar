@@ -138,6 +138,8 @@ func newEngine(
 		case !p.WritesFiles() && once:
 			log.Info("Skipping provisioner, because it needs a running Grafana")
 			continue
+		case p.Type == config.TypeAdminPassword:
+			provisioner = provision.NewAdminPassword(grafanaClient, log)
 		case p.Type == config.TypeDashboards && !p.WritesFiles():
 			provisioner = provision.NewDashboards(p, cfg.Downloads, grafanaClient, log)
 		case !p.WritesFiles():
@@ -154,6 +156,10 @@ func newEngine(
 		}
 
 		err := engine.Add(p.Name, provisioner, log, func(onChange, onError func()) (sidecar.Sources, error) {
+			if p.Type == config.TypeAdminPassword {
+				return provision.NewAdminCredentials(onChange), nil
+			}
+
 			return kube.NewSources(kubeClient, p, log, onChange, onError)
 		})
 		if err != nil {

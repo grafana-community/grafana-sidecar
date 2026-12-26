@@ -1,8 +1,8 @@
 # grafana-sidecar
 
 A Kubernetes sidecar that provisions Grafana from ConfigMaps and Secrets. One container handles data sources, plugins,
-alerting, dashboards, access control and everything Grafana offers through its `/apis` API, such as Git Sync
-repositories and folders. It needs no custom resource definitions.
+alerting, dashboards, access control, the admin password and everything Grafana offers through its `/apis` API, such as
+Git Sync repositories and folders. It needs no custom resource definitions.
 
 It is meant to replace [k8s-sidecar](https://github.com/kiwigrid/k8s-sidecar) in the
 [Grafana Helm chart](https://github.com/grafana-community/helm-charts/tree/main/charts/grafana), where every kind of
@@ -309,6 +309,43 @@ It handles `Folder`, `TemplateGroup`, `TimeInterval`, `Receiver`, `InhibitionRul
 - The settings of a `Receiver` contain its passwords, so put it into a Secret.
 - Before you switch from files, let Grafana delete the old objects with the `delete...` lists of the files. An object
   with the same title would otherwise be rejected.
+
+### Admin password
+
+Grafana only uses `admin_password` when it creates its database, so a later change has no effect. The provisioner
+`admin-password` makes up for that. It has no settings of its own, but reads the same environment variables as Grafana:
+
+```yaml
+provisioners:
+  - type: admin-password
+```
+
+| Variable                           | Description                                                                    |
+|------------------------------------|--------------------------------------------------------------------------------|
+| `GF_SECURITY_ADMIN_USER`           | Login name, by default `admin`. The user has to exist and is not renamed.      |
+| `GF_SECURITY_ADMIN_PASSWORD`       | Password. There is no default.                                                 |
+
+Give the sidecar the same variables as Grafana. There are three ways to set them, and the sidecar supports all of them:
+
+| Value                                                     | A new password is set                       |
+|-----------------------------------------------------------|---------------------------------------------|
+| `secretKeyRef` to a Secret                                | after a restart of the pod, because Kubernetes doesn't change the environment of a running container |
+| `GF_SECURITY_ADMIN_PASSWORD=$__file{/etc/secrets/password}` | without a restart, when the mounted Secret changes |
+| `GF_SECURITY_ADMIN_PASSWORD__FILE=/etc/secrets/password`  | without a restart, but see below            |
+
+- The distroless images of Grafana ignore variables that end in `__FILE`, and start with the password `admin`. Use
+  `$__file{<path>}` there. It works with all images.
+- Mount the Secret into both containers, but not with `subPath`, because Kubernetes doesn't update such files.
+- The sidecar first tries to log in with the password, and changes it only if that fails. A change logs the user out
+  everywhere.
+- It does so when it starts, when a file changes and when Grafana is back after an outage. A password that was changed in
+  the UI stays until then.
+- The [credentials](#credentials) of the sidecar must not depend on this password, because the old one stops working. Use
+  the [service account token](#service-account-token). A service account token of Grafana itself is not enough, because
+  this needs a server admin.
+- Grafana refuses the change if the login form is disabled, or if the user comes from an external login such as LDAP.
+- Grafana answers with "Failed to update user password" if the password is shorter than four characters or doesn't match
+  its password policy.
 
 ### Organizations
 
