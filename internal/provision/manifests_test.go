@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -297,39 +296,33 @@ func TestConnectionsAreAppliedFirstAndDeletedLast(t *testing.T) {
 func TestConnectionInUseIsKept(t *testing.T) {
 	t.Parallel()
 
-	foreign := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "provisioning.grafana.app/v0alpha1", "kind": "Repository",
-		"metadata": map[string]any{"name": "ui", "namespace": "org-2"},
-		"spec":     map[string]any{"connection": map[string]any{"name": "app"}},
-	}}
-	m, client := newManifests(t, foreign)
+	m, client := newManifests(t)
 
 	_, err := syncManifests(t, m, connection)
 	require.NoError(t, err)
 	changes(client)
 
-	_, err = syncManifests(t, m)
+	failOn(client, "delete", "connections", apierrors.NewInvalid(connectionKind, "app", nil))
+
+	changed, err := syncManifests(t, m)
 	require.NoError(t, err)
-	assert.Empty(t, changes(client))
-
-	// Grafana still needs the connection while it deletes the repository.
-	terminating := foreign.DeepCopy()
-	terminating.SetDeletionTimestamp(&metav1.Time{Time: time.Unix(1e9, 0)})
-
-	_, err = client.Resource(repositories).Namespace("org-2").Update(t.Context(), terminating, metav1.UpdateOptions{})
-	require.NoError(t, err)
-	changes(client)
-
-	_, err = syncManifests(t, m)
-	require.ErrorContains(t, err, "waiting for the deletion of repository ui")
-	assert.Empty(t, changes(client))
-
-	require.NoError(t, client.Resource(repositories).Namespace("org-2").Delete(t.Context(), "ui", metav1.DeleteOptions{}))
-	changes(client)
-
-	_, err = syncManifests(t, m)
-	require.NoError(t, err)
+	assert.False(t, changed)
 	assert.Equal(t, []string{"delete connections"}, changes(client))
+
+	// Nobody uses it any more.
+	client.ReactionChain = client.ReactionChain[1:]
+
+	changed, err = m.Publish(t.Context())
+	require.NoError(t, err)
+	assert.True(t, changed)
+
+	// Every other error is reported.
+	_, err = syncManifests(t, m, connection)
+	require.NoError(t, err)
+	failOn(client, "delete", "connections", apierrors.NewInternalError(errors.New("refused")))
+
+	_, err = syncManifests(t, m)
+	require.ErrorContains(t, err, "refused")
 }
 
 func TestFailedConnection(t *testing.T) {
@@ -469,31 +462,6 @@ func TestManifestsGzip(t *testing.T) {
 
 	_, err := client.Resource(repositories).Namespace("org-2").Get(t.Context(), "a", metav1.GetOptions{})
 	assert.True(t, apierrors.IsNotFound(err))
-}
-
-func TestConnectionIsKeptIfItsUseIsUnknown(t *testing.T) {
-	t.Parallel()
-
-	m, client := newManifests(t)
-	_, err := syncManifests(t, m, connection)
-	require.NoError(t, err)
-
-	client.PrependReactor("list", "repositories", func(action clienttesting.Action) (bool, runtime.Object, error) {
-		list, ok := action.(clienttesting.ListAction)
-		require.True(t, ok)
-
-		// Only the request that includes the repositories of others.
-		if !list.GetListRestrictions().Labels.Empty() {
-			return false, nil, nil
-		}
-
-		return true, nil, apierrors.NewInternalError(errors.New("refused"))
-	})
-	changes(client)
-
-	_, err = syncManifests(t, m)
-	require.ErrorContains(t, err, "find repositories that use a connection")
-	assert.Empty(t, changes(client))
 }
 
 func TestManifestsTakeOver(t *testing.T) {

@@ -558,16 +558,18 @@ func (m *Manifests) prune(ctx context.Context, r config.GroupKind) (bool, error)
 
 	var errs []error
 
-	if kind == connectionKind && len(stale) > 0 {
-		if stale, err = m.unusedConnections(ctx, stale); err != nil {
-			errs = append(errs, err)
-		}
-	}
-
 	changed := false
 
 	for _, name := range stale {
-		if err := m.objects(*gvr).Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		err := m.objects(*gvr).Delete(ctx, name, metav1.DeleteOptions{})
+
+		if kind == connectionKind && apierrors.IsInvalid(err) {
+			// Somebody else created a repository that uses it. The next sync tries again.
+			m.logger.Warn("Keeping connection without manifest, because Grafana refused to delete it", "name", name, "error", err)
+			continue
+		}
+
+		if err != nil && !apierrors.IsNotFound(err) {
 			errs = append(errs, fmt.Errorf("%s: %w", name, err))
 			continue
 		}
@@ -597,55 +599,6 @@ func (m *Manifests) usesConnections() bool {
 	}
 
 	return false
-}
-
-// unusedConnections returns the connections that no repository uses, including
-// repositories created by others. Grafana still needs the connection while it
-// deletes a repository. An error is returned for these connections, so that
-// they are tried again.
-func (m *Manifests) unusedConnections(ctx context.Context, names []string) ([]string, error) {
-	gvr, err := m.resource(ctx, repositoryKind)
-	if err != nil {
-		return nil, err
-	}
-
-	var repositories []unstructured.Unstructured
-
-	if gvr != nil {
-		if repositories, err = listAll(ctx, m.objects(*gvr), ""); err != nil {
-			return nil, fmt.Errorf("find repositories that use a connection: %w", err)
-		}
-	}
-
-	active, terminating := map[string]string{}, map[string]string{}
-
-	for i := range repositories {
-		users := active
-		if repositories[i].GetDeletionTimestamp() != nil {
-			users = terminating
-		}
-
-		users[connectionOf(&repositories[i])] = repositories[i].GetName()
-	}
-
-	var (
-		unused []string
-		errs   []error
-	)
-
-	for _, name := range names {
-		switch {
-		case active[name] != "":
-			m.logger.Info("Keeping connection without manifest, because a repository uses it",
-				"name", name, "repository", active[name])
-		case terminating[name] != "":
-			errs = append(errs, fmt.Errorf("%s: waiting for the deletion of repository %s", name, terminating[name]))
-		default:
-			unused = append(unused, name)
-		}
-	}
-
-	return unused, errors.Join(errs...)
 }
 
 // Resync returns how often Stage and Publish should run without a change.

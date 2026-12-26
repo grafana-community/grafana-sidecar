@@ -32,3 +32,4 @@ provisioners:
       - group: folder.grafana.app
         kind: Folder
   - type: repositories
+    resyncInterval: 1s

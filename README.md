@@ -245,7 +245,8 @@ spec:
 ```
 
 - Connections are applied before repositories. A repository is skipped while its connection can't be applied.
-- A connection without manifest is only deleted when no repository uses it, including repositories created in the UI.
+- Grafana refuses to delete a connection that a repository still uses, for example one created in the UI. The connection
+  stays then, and the next sync tries again.
 - If no manifest defines or references a connection, the credentials don't need the permission to list them.
 
 `repositories` handles the `Repository` and `Connection` objects of Git Sync. `manifests` handles the kinds you list, and

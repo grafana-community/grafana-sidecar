@@ -228,8 +228,18 @@ func TestSidecar(t *testing.T) {
 	t.Run("Git Sync", func(t *testing.T) {
 		p.eventually(t, gitSync+"connections/e2e")
 		p.eventually(t, gitSync+"repositories/e2e")
+
+		// Somebody creates another repository with the same connection.
+		status, body := request(t, http.MethodPost, p.grafanaURL+gitSync+"repositories", readFile(t, "repository.json"))
+		require.Equal(t, http.StatusCreated, status, body)
+
 		require.NoError(t, p.client.CoreV1().Secrets(namespace).Delete(t.Context(), "git-sync", metav1.DeleteOptions{}))
 		p.eventuallyGone(t, gitSync+"repositories/e2e")
+		time.Sleep(3 * time.Second)
+		p.eventually(t, gitSync+"connections/e2e")
+
+		status, body = request(t, http.MethodDelete, p.grafanaURL+gitSync+"repositories/other", "")
+		require.Equal(t, http.StatusOK, status, body)
 		p.eventuallyGone(t, gitSync+"connections/e2e")
 	})
 
