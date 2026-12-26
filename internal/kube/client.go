@@ -11,7 +11,10 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 )
 
-const namespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+const (
+	namespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+	userAgent     = "grafana-sidecar"
+)
 
 // Client reads metadata and content separately, because the content of all
 // objects together can be large.
@@ -29,7 +32,7 @@ func NewClient(insecureSkipVerify bool) (*Client, error) {
 		return nil, fmt.Errorf("load Kubernetes client configuration: %w", err)
 	}
 
-	cfg.UserAgent = "grafana-sidecar"
+	cfg.UserAgent = userAgent
 
 	if insecureSkipVerify {
 		cfg.Insecure = true

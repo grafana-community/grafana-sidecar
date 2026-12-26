@@ -209,6 +209,29 @@ func TestSidecar(t *testing.T) {
 		p.eventuallyGone(t, "/api/dashboards/uid/api")
 	})
 
+	t.Run("events", func(t *testing.T) {
+		createConfigMap(t, p.client, configMap("broken", "grafana_dashboard", "broken.json", "{"))
+		// The sidecar accepts it, but Grafana doesn't.
+		createConfigMap(t, p.client, configMap("rejected", "grafana_dashboard", "rejected.json", dashboard("not/valid")))
+
+		for name, reason := range map[string]string{"broken": "Invalid", "rejected": "ApplyFailed"} {
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				cm, err := p.client.CoreV1().ConfigMaps(namespace).Get(t.Context(), name, metav1.GetOptions{})
+				require.NoError(c, err)
+
+				// This is how kubectl describe finds them.
+				events, err := p.client.CoreV1().Events(namespace).List(t.Context(),
+					metav1.ListOptions{FieldSelector: "involvedObject.uid=" + string(cm.UID)})
+				require.NoError(c, err)
+				require.NotEmpty(c, events.Items)
+				assert.Equal(c, reason, events.Items[0].Reason)
+				assert.Contains(c, events.Items[0].Message, "Key "+name+".json: ")
+			}, timeout, tick, name)
+
+			p.deleteConfigMap(t, name)
+		}
+	})
+
 	t.Run("organization", func(t *testing.T) {
 		// Until now, Grafana refused the dashboards for it.
 		status, body := request(t, http.MethodPost, p.grafanaURL+"/api/orgs", `{"name": "Second"}`)

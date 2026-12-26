@@ -169,6 +169,8 @@ type Grafana struct {
 // Kubernetes configures the Kubernetes API client.
 type Kubernetes struct {
 	InsecureSkipVerify bool `json:"insecureSkipVerify"`
+	// Events reports failures as Events of the affected ConfigMap or Secret.
+	Events bool `json:"events"`
 }
 
 // Sync controls how changes are collected into one update of Grafana.

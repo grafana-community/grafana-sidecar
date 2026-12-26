@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +30,8 @@ type cluster struct {
 	// data has the content of a single key by the name of the ConfigMap, which
 	// is also its label.
 	data map[string]string
+	// events has the names of the ConfigMaps with an event.
+	events []string
 }
 
 func (c *cluster) set(name, content string) {
@@ -51,6 +54,12 @@ func (c *cluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var response any
 
 	switch content, ok := c.data[name]; {
+	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/namespaces/default/events":
+		var event struct{ InvolvedObject struct{ Name string } }
+
+		_ = json.NewDecoder(r.Body).Decode(&event)
+		c.events = append(c.events, event.InvolvedObject.Name)
+		response = map[string]any{"kind": "Event", "apiVersion": "v1"}
 	case isConfigMap && name == "":
 		items := []any{}
 
@@ -206,6 +215,30 @@ func TestHandover(t *testing.T) {
 	stop = start(t, configFile)
 
 	require.Eventually(t, func() bool { return count(reload) == 2 }, 10*time.Second, 10*time.Millisecond)
+	require.NoError(t, stop())
+}
+
+func TestEvents(t *testing.T) {
+	c, _, configFile := setup(t, "http://localhost:1")
+	c.set("api", "{")
+
+	events := func() []string {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+
+		return slices.Clone(c.events)
+	}
+
+	require.NoError(t, start(t, configFile)())
+	assert.Empty(t, events(), "they are off by default")
+
+	raw, err := os.ReadFile(configFile)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(configFile, append(raw, "kubernetes: {events: true}\n"...), 0o600))
+
+	stop := start(t, configFile)
+
+	require.Eventually(t, func() bool { return slices.Equal(events(), []string{"api"}) }, 10*time.Second, 10*time.Millisecond)
 	require.NoError(t, stop())
 }
 
