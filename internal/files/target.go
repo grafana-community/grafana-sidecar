@@ -70,7 +70,8 @@ type state struct {
 }
 
 // NewTarget creates the first folder if needed and loads the state from it.
-// Files may be written to every folder and its subfolders.
+// Files may be written to every folder and its subfolders. The other folders are
+// created together with their first file.
 func NewTarget(name string, folders []string, mode os.FileMode, logger *slog.Logger) (*Target, error) {
 	t := &Target{name: name, mode: mode, logger: logger}
 
@@ -288,6 +289,12 @@ func (t *Target) Apply(desired map[string]File, keep map[string]bool) error {
 }
 
 func (t *Target) writeTo(open func(string) (*os.Root, string, error), path string, data []byte) error {
+	if folder, _, ok := t.split(path); ok {
+		if err := os.MkdirAll(folder, 0o755); err != nil {
+			return err
+		}
+	}
+
 	root, rel, err := open(path)
 	if err != nil {
 		return err

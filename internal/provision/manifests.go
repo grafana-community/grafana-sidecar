@@ -37,6 +37,9 @@ const (
 
 	specChecksum   = "grafana-sidecar/spec-checksum"
 	secureChecksum = "grafana-sidecar/secure-checksum"
+	// secureFields has the names of the secure values that the manifest sets.
+	// Grafana adds some of its own, such as the secret of a webhook.
+	secureFields = "grafana-sidecar/secure-fields"
 
 	// grafanaPrefix marks labels and annotations that Grafana sets itself.
 	grafanaPrefix = "grafana.app/"
@@ -212,9 +215,22 @@ func (m *Manifests) addManifest(manifest *unstructured.Unstructured) error {
 		return fmt.Errorf("%s %q is %w, using the oldest one", gvk.Kind, name, errDuplicate)
 	}
 
+	removeServerFields(manifest)
+
 	byName[name] = manifest
 
 	return nil
+}
+
+// removeServerFields removes what only the server sets, so that an exported
+// object can be used as a manifest.
+func removeServerFields(manifest *unstructured.Unstructured) {
+	for _, field := range []string{
+		"uid", "resourceVersion", "generation", "creationTimestamp", "deletionTimestamp", "deletionGracePeriodSeconds",
+		"managedFields", "selfLink",
+	} {
+		unstructured.RemoveNestedField(manifest.Object, "metadata", field)
+	}
 }
 
 // Publish applies all manifests in the configured order and then deletes
@@ -394,7 +410,7 @@ func (m *Manifests) create(
 	kind := manifest.GroupVersionKind().GroupKind()
 	if ownershipOf(kind) == ownedByName && !m.owns(kind, desired) {
 		logger.Warn("This object won't be deleted together with its manifest, because its name lacks the prefix",
-			"prefix", m.namePrefix())
+			"prefix", m.cfg.NamePrefix())
 	}
 
 	return nil
@@ -437,6 +453,8 @@ func (m *Manifests) desired(manifest, existing *unstructured.Unstructured, sum s
 	if existing != nil {
 		copyGrafanaKeys(lbls, existing.GetLabels())
 		copyGrafanaKeys(annotations, existing.GetAnnotations())
+		// The manifest decides about the folder, also if it has none.
+		delete(annotations, folderAnnotation)
 		desired.SetResourceVersion(existing.GetResourceVersion())
 		desired.SetFinalizers(existing.GetFinalizers())
 
@@ -444,6 +462,8 @@ func (m *Manifests) desired(manifest, existing *unstructured.Unstructured, sum s
 		// old ones if there are none, so they are only sent after a change.
 		if existing.GetAnnotations()[secureChecksum] == secureSum {
 			delete(desired.Object, "secure")
+		} else {
+			removeSecure(desired, existing)
 		}
 	}
 
@@ -453,12 +473,37 @@ func (m *Manifests) desired(manifest, existing *unstructured.Unstructured, sum s
 	marks := m.marks(sum, secureSum)
 	maps.Copy(lbls, marks.GetLabels())
 	maps.Copy(annotations, marks.GetAnnotations())
+
+	if fields, ok := secure.(map[string]any); ok && len(fields) > 0 {
+		annotations[secureFields] = strings.Join(slices.Sorted(maps.Keys(fields)), ",")
+	}
+
 	m.mark(manifest.GroupVersionKind().GroupKind(), annotations)
 
 	desired.SetLabels(lbls)
 	desired.SetAnnotations(annotations)
 
 	return desired, nil
+}
+
+// removeSecure tells Grafana to delete the secure values that an earlier version
+// of the manifest had. It keeps those that are just missing in a request.
+func removeSecure(desired, existing *unstructured.Unstructured) {
+	stored, _ := existing.Object["secure"].(map[string]any) //nolint:errcheck // None then.
+	wanted, _ := desired.Object["secure"].(map[string]any)  //nolint:errcheck // None then.
+
+	for field := range strings.SplitSeq(existing.GetAnnotations()[secureFields], ",") {
+		if stored[field] == nil || wanted[field] != nil {
+			continue
+		}
+
+		if wanted == nil {
+			wanted = map[string]any{}
+			desired.Object["secure"] = wanted
+		}
+
+		wanted[field] = map[string]any{"remove": true}
+	}
 }
 
 // noSecure is the checksum of a manifest without secure values.
@@ -601,6 +646,10 @@ func (m *Manifests) prune(ctx context.Context, r config.GroupKind) (bool, error)
 			// Somebody else created a repository that uses it. The next sync tries again.
 			m.logger.Warn("Keeping connection without manifest, because Grafana refused to delete it", "name", name, "error", err)
 			continue
+		}
+
+		if isFatal(err) {
+			return changed, err
 		}
 
 		if err != nil && !apierrors.IsNotFound(err) {

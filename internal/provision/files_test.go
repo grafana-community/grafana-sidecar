@@ -132,6 +132,37 @@ func TestFilesInitialReload(t *testing.T) {
 	assert.True(t, publish(t, files))
 }
 
+func TestFilesInitialReloadIsOnlySkippedForTheFirstFiles(t *testing.T) {
+	t.Parallel()
+
+	first := []kube.Object{object("a", map[string]string{"a": "1"})}
+
+	for name, tt := range map[string]struct {
+		objects []kube.Object
+		publish bool
+	}{
+		"no files at first":        {nil, true},
+		"Grafana is still blocked": {first, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			grafana := &fakeReloader{}
+			files := newFiles(t, t.TempDir(), grafana, func(p *config.Provisioner) { p.Reload.Initial = new(false) })
+
+			require.NoError(t, files.Stage(t.Context(), tt.objects))
+
+			if tt.publish {
+				assert.False(t, publish(t, files))
+			}
+
+			require.NoError(t, files.Stage(t.Context(), []kube.Object{object("a", map[string]string{"a": "2"})}))
+			assert.True(t, publish(t, files))
+			assert.Len(t, grafana.paths, 1)
+		})
+	}
+}
+
 func TestFilesOnce(t *testing.T) {
 	t.Parallel()
 
