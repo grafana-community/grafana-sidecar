@@ -88,7 +88,7 @@ func NewClient(cfg *config.Grafana) (*Client, error) {
 	baseURL := strings.TrimRight(cfg.URL, "/")
 
 	// The default rate limit is meant for the Kubernetes API and would make
-	// hundreds of objects take minutes.
+	// hundreds of dashboards take minutes.
 	restConfig := &rest.Config{Host: baseURL, QPS: -1}
 
 	dyn, err := dynamic.NewForConfigAndClient(restConfig, httpClient)
@@ -208,6 +208,17 @@ func do(ctx context.Context, client *http.Client, method, baseURL, path string, 
 	}
 
 	return nil
+}
+
+// MinRefreshInterval returns the setting min_refresh_interval, such as "5s".
+func (c *Client) MinRefreshInterval(ctx context.Context) (string, error) {
+	var settings struct {
+		MinRefreshInterval string `json:"minRefreshInterval"`
+	}
+
+	err := do(ctx, c.http, http.MethodGet, c.baseURL, "/api/frontend/settings", &settings)
+
+	return settings.MinRefreshInterval, err
 }
 
 // PreferredVersion returns the version Grafana prefers for an API group, or ""

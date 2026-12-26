@@ -1,6 +1,8 @@
 package e2e
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -34,6 +36,28 @@ func configMap(name, label, key, content string) *corev1.ConfigMap {
 	}
 }
 
+// compressed gzips the content of a ConfigMap.
+func compressed(t *testing.T, cm *corev1.ConfigMap) *corev1.ConfigMap {
+	t.Helper()
+
+	cm.BinaryData = map[string][]byte{}
+
+	for key, content := range cm.Data {
+		var out bytes.Buffer
+
+		writer := gzip.NewWriter(&out)
+		_, err := writer.Write([]byte(content))
+		require.NoError(t, err)
+		require.NoError(t, writer.Close())
+
+		cm.BinaryData[key+".gz"] = out.Bytes()
+	}
+
+	cm.Data = nil
+
+	return cm
+}
+
 func secret(name, label, key, content string) *corev1.Secret {
 	return &corev1.Secret{
 		Name: name, Labels: map[string]string{label: "1"},
@@ -61,7 +85,24 @@ func (p *pod) deleteConfigMap(t *testing.T, name string) {
 func createObjects(t *testing.T, client kubernetes.Interface) {
 	t.Helper()
 
+	inFolder := configMap("api", "grafana_dashboard", "api.json", dashboard("api"))
+	inFolder.Annotations = map[string]string{"k8s-sidecar-target-directory": "Team/Sub"}
+
+	// Made for k8s-sidecar, with things that only file provisioning accepts.
+	compat := configMap("compat", "grafana_dashboard", "compat.json",
+		`{"uid": "compat", "title": "Compat", "schemaVersion": 41, "refresh": "2s"}`+"\n}\n")
+	compat.Annotations = map[string]string{"k8s-sidecar-target-directory": "/tmp/dashboards/Security"}
+
 	for _, cm := range []*corev1.ConfigMap{
+		inFolder,
+		compat,
+		configMap("v2", "grafana_dashboard", "v2.json", readFile(t, "dashboard-v2.json")),
+		// Old dashboards don't match the schema of the API.
+		configMap("old", "grafana_dashboard", "old.json", `{"uid": "old", "title": "Old", "schemaVersion": 16,
+			"panels": [{"id": 1, "type": "graph", "title": "Panel", "datasource": null}]}`),
+		configMap("name", "grafana_dashboard", "name.json", `{"uid": "name", "title": "Name", "schemaVersion": 41,
+			"panels": [{"id": 1, "type": "timeseries", "title": "Panel", "datasource": "E2E"}]}`),
+		compressed(t, configMap("gz", "grafana_dashboard", "gz.json", dashboard("gz"))),
 		configMap("file", "grafana_dashboard_file", "file.json", dashboard("file")),
 		configMap("contact-point", "grafana_alert", "contact-point.yaml", readFile(t, "contact-point.yaml")),
 		configMap("folder", "grafana_manifest", "folder.yaml",
@@ -144,6 +185,23 @@ func TestSidecar(t *testing.T) {
 		p.eventually(t, "/api/dashboards/uid/burst-29")
 		time.Sleep(2 * time.Second)
 		p.eventuallyReloads(t, "dashboard-files", 2)
+	})
+
+	t.Run("dashboards", func(t *testing.T) {
+		p.eventually(t, "/api/dashboards/uid/api", `"folderTitle":"Sub"`)
+		p.eventually(t, "/api/dashboards/uid/old")
+		p.eventually(t, "/api/dashboards/uid/compat", `"folderTitle":"Security"`, `"refresh":"5s"`)
+		p.eventually(t, "/api/dashboards/uid/gz")
+		p.eventually(t, "/api/dashboards/uid/name", `"datasource":"E2E"`)
+		p.eventually(t, "/apis/dashboard.grafana.app/v2/namespaces/default/dashboards/v2", `"title":"V2"`)
+		p.eventually(t, "/api/dashboards/uid/download", `"title":"Downloaded"`, `"uid":"e2e"`)
+
+		_, body := request(t, http.MethodPost, p.grafanaURL+"/api/dashboards/db",
+			`{"overwrite": true, "dashboard": {"uid": "api", "title": "x"}}`)
+		assert.Contains(t, body, "Cannot save provisioned dashboard")
+
+		p.deleteConfigMap(t, "api")
+		p.eventuallyGone(t, "/api/dashboards/uid/api")
 	})
 
 	t.Run("manifests", func(t *testing.T) {

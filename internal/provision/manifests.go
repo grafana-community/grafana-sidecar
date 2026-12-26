@@ -57,6 +57,8 @@ type API interface {
 	ResourceName(ctx context.Context, group, version, kind string) (string, error)
 	Dynamic() dynamic.Interface
 	Metadata() metadata.Interface
+	// MinRefreshInterval returns the lowest refresh interval of a dashboard.
+	MinRefreshInterval(ctx context.Context) (string, error)
 }
 
 // Manifests applies Grafana API objects found in resources. Objects it created
@@ -74,6 +76,9 @@ type Manifests struct {
 	// complete is false if a manifest is invalid. It might belong to an existing
 	// object then, so nothing is deleted.
 	complete bool
+
+	// fieldValidation is sent with every change.
+	fieldValidation string
 }
 
 type manifestSource struct {
@@ -236,7 +241,7 @@ func (m *Manifests) applyAll(ctx context.Context) (bool, error) {
 				continue
 			}
 
-			applied, err := m.apply(ctx, manifest, plurals)
+			applied, err := m.apply(ctx, manifest, "", plurals)
 			changed = changed || applied
 
 			if isFatal(err) {
@@ -272,9 +277,10 @@ func isFatal(err error) bool {
 		errors.Is(err, grafana.ErrUnavailable)
 }
 
-// apply creates or updates an object.
+// apply creates or updates an object. Without sum, a checksum of the manifest
+// is used to detect changes.
 func (m *Manifests) apply(
-	ctx context.Context, manifest *unstructured.Unstructured, plurals map[schema.GroupVersionKind]string,
+	ctx context.Context, manifest *unstructured.Unstructured, sum string, plurals map[schema.GroupVersionKind]string,
 ) (bool, error) {
 	gvk := manifest.GroupVersionKind()
 
@@ -297,7 +303,7 @@ func (m *Manifests) apply(
 
 	existing, err := client.Get(ctx, manifest.GetName(), metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		err = m.create(ctx, client, manifest, logger)
+		err = m.create(ctx, client, manifest, sum, logger)
 		if !apierrors.IsAlreadyExists(err) {
 			return err == nil, err
 		}
@@ -310,7 +316,7 @@ func (m *Manifests) apply(
 		return false, err
 	}
 
-	desired, err := m.desired(manifest, existing)
+	desired, err := m.desired(manifest, existing, sum)
 	if err != nil {
 		return false, err
 	}
@@ -323,7 +329,7 @@ func (m *Manifests) apply(
 		logger.Warn("Taking over an object that was not created by this provisioner")
 	}
 
-	if _, err := client.Update(ctx, desired, metav1.UpdateOptions{}); err != nil {
+	if _, err := client.Update(ctx, desired, metav1.UpdateOptions{FieldValidation: m.fieldValidation}); err != nil {
 		return false, err
 	}
 
@@ -333,14 +339,15 @@ func (m *Manifests) apply(
 }
 
 func (m *Manifests) create(
-	ctx context.Context, client dynamic.ResourceInterface, manifest *unstructured.Unstructured, logger *slog.Logger,
+	ctx context.Context, client dynamic.ResourceInterface, manifest *unstructured.Unstructured, sum string,
+	logger *slog.Logger,
 ) error {
-	desired, err := m.desired(manifest, nil)
+	desired, err := m.desired(manifest, nil, sum)
 	if err != nil {
 		return err
 	}
 
-	if _, err := client.Create(ctx, desired, metav1.CreateOptions{}); err != nil {
+	if _, err := client.Create(ctx, desired, metav1.CreateOptions{FieldValidation: m.fieldValidation}); err != nil {
 		return err
 	}
 
@@ -359,7 +366,7 @@ func upToDate(existing, desired metav1.Object) bool {
 }
 
 // desired returns the object to send. existing is nil if it has to be created.
-func (m *Manifests) desired(manifest, existing *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+func (m *Manifests) desired(manifest, existing *unstructured.Unstructured, sum string) (*unstructured.Unstructured, error) {
 	desired := manifest.DeepCopy()
 	delete(desired.Object, "status")
 	desired.SetNamespace(m.namespace)
@@ -371,13 +378,14 @@ func (m *Manifests) desired(manifest, existing *unstructured.Unstructured) (*uns
 		return nil, err
 	}
 
-	rest := maps.Clone(manifest.Object)
-	delete(rest, "secure")
-	delete(rest, "status")
+	if sum == "" {
+		rest := maps.Clone(manifest.Object)
+		delete(rest, "secure")
+		delete(rest, "status")
 
-	specSum, err := checksum(rest)
-	if err != nil {
-		return nil, err
+		if sum, err = checksum(rest); err != nil {
+			return nil, err
+		}
 	}
 
 	lbls, annotations := map[string]string{}, map[string]string{}
@@ -398,13 +406,25 @@ func (m *Manifests) desired(manifest, existing *unstructured.Unstructured) (*uns
 	maps.Copy(lbls, manifest.GetLabels())
 	maps.Copy(annotations, manifest.GetAnnotations())
 
-	lbls[managedByLabel], lbls[provisionerLabel] = managedByValue, m.cfg.Name
-	annotations[specChecksum], annotations[secureChecksum] = specSum, secureSum
+	marks := m.marks(sum, secureSum)
+	maps.Copy(lbls, marks.GetLabels())
+	maps.Copy(annotations, marks.GetAnnotations())
 
 	desired.SetLabels(lbls)
 	desired.SetAnnotations(annotations)
 
 	return desired, nil
+}
+
+// noSecure is the checksum of a manifest without secure values.
+var noSecure, _ = checksum(nil) //nolint:errcheck // Always possible.
+
+// marks returns the labels and annotations that upToDate compares.
+func (m *Manifests) marks(specSum, secureSum string) *metav1.PartialObjectMetadata {
+	return &metav1.PartialObjectMetadata{
+		Labels:      map[string]string{managedByLabel: managedByValue, provisionerLabel: m.cfg.Name},
+		Annotations: map[string]string{specChecksum: specSum, secureChecksum: secureSum},
+	}
 }
 
 func copyGrafanaKeys(dst, src map[string]string) {
@@ -444,6 +464,26 @@ func (m *Manifests) resource(ctx context.Context, kind schema.GroupKind) (*schem
 	}
 
 	return new(kind.WithVersion(version).GroupVersion().WithResource(plural)), nil
+}
+
+func listAll(ctx context.Context, client dynamic.ResourceInterface, selector string) ([]unstructured.Unstructured, error) {
+	var items []unstructured.Unstructured
+
+	opts := metav1.ListOptions{LabelSelector: selector, Limit: listLimit}
+
+	for {
+		list, err := client.List(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+
+		items = append(items, list.Items...)
+
+		opts.Continue = list.GetContinue()
+		if opts.Continue == "" {
+			return items, nil
+		}
+	}
 }
 
 // listMetadata leaves out the content of objects, which can be large.

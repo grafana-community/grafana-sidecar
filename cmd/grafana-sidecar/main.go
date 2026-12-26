@@ -110,9 +110,15 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 func newEngine(
 	cfg *config.Config, once bool, registry prometheus.Registerer, logger *slog.Logger,
 ) (*sidecar.Engine, error) {
-	kubeClient, err := kube.NewClient(cfg.Kubernetes.InsecureSkipVerify)
-	if err != nil {
-		return nil, err
+	var (
+		kubeClient *kube.Client
+		err        error
+	)
+
+	if slices.ContainsFunc(cfg.Provisioners, func(p config.Provisioner) bool { return p.Resource != config.ResourceNone }) {
+		if kubeClient, err = kube.NewClient(cfg.Kubernetes.InsecureSkipVerify); err != nil {
+			return nil, err
+		}
 	}
 
 	grafanaClient, err := grafana.NewClient(&cfg.Grafana)
@@ -132,6 +138,8 @@ func newEngine(
 		case !p.WritesFiles() && once:
 			log.Info("Skipping provisioner, because it needs a running Grafana")
 			continue
+		case p.Type == config.TypeDashboards && !p.WritesFiles():
+			provisioner = provision.NewDashboards(p, cfg.Downloads, grafanaClient, log)
 		case !p.WritesFiles():
 			provisioner = provision.NewManifests(p, grafanaClient, log)
 		default:
@@ -140,7 +148,7 @@ func newEngine(
 				reloader = grafanaClient
 			}
 
-			if provisioner, err = provision.NewFiles(p, reloader, log); err != nil {
+			if provisioner, err = provision.NewFiles(p, cfg.Downloads, reloader, log); err != nil {
 				return nil, fmt.Errorf("provisioner %s: %w", p.Name, err)
 			}
 		}

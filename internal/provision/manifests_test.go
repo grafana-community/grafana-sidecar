@@ -42,6 +42,7 @@ type fakeAPI struct {
 }
 
 func (f *fakeAPI) PreferredVersion(context.Context, string) (string, error) { return "v0alpha1", f.err }
+func (f *fakeAPI) MinRefreshInterval(context.Context) (string, error)       { return "5s", f.err }
 func (f *fakeAPI) Dynamic() dynamic.Interface                               { return f.client }
 func (f *fakeAPI) Metadata() metadata.Interface                             { return &fakeMetadata{client: f.client} }
 
@@ -89,7 +90,7 @@ func (f *fakeAPI) ResourceName(_ context.Context, _, _, kind string) (string, er
 	}
 
 	return map[string]string{
-		"Repository": "repositories", "Connection": "connections",
+		"Repository": "repositories", "Connection": "connections", "Dashboard": "dashboards", "Folder": "folders",
 	}[kind], nil
 }
 
