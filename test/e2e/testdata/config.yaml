@@ -1,6 +1,8 @@
 grafana:
   tokenFile: /kube/token
   tokenHeader: X-JWT-Assertion
+kubernetes:
+  events: true
 downloads:
   # The certificate of k3s.
   insecureSkipVerify: true
