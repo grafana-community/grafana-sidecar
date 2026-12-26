@@ -149,6 +149,50 @@ func TestBurstIsPublishedOnce(t *testing.T) {
 	})
 }
 
+func TestChangesAreHandledInOrder(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture()
+		_, folders := f.add(t, "folders")
+		dashboards, d := f.add(t, "dashboards")
+		wait := f.run(t)
+		wait(time.Second)
+
+		both := []string{"stage folders", "stage dashboards", "publish folders", "publish dashboards"}
+
+		d.onChange()
+		time.Sleep(500 * time.Millisecond)
+		folders.onChange()
+		assert.Equal(t, both, wait(time.Minute), "the later change is the one the other depends on")
+
+		f.set(errors.New("rejected"), &dashboards.publishErr)
+		d.onChange()
+		assert.Equal(t, []string{"stage dashboards", "publish dashboards"}, wait(1500*time.Millisecond))
+		folders.onChange()
+		assert.Equal(t, []string{"stage folders", "publish folders", "publish dashboards"}, wait(1200*time.Millisecond),
+			"a retry doesn't overtake a change")
+	})
+}
+
+func TestOutageKeepsTheOrder(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture()
+		f.add(t, "folders")
+		dashboards, d := f.add(t, "dashboards")
+		wait := f.run(t)
+		wait(time.Second)
+
+		f.set(grafana.ErrUnavailable, &dashboards.publishErr)
+		d.onChange()
+		assert.Equal(t, []string{"stage dashboards", "publish dashboards"}, wait(1500*time.Millisecond))
+
+		f.set(nil, &dashboards.publishErr)
+		assert.Equal(t, []string{"publish folders", "publish dashboards"}, wait(time.Hour),
+			"Grafana can have lost the folders")
+	})
+}
+
 func TestConstantChangesAreNotStarved(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

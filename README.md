@@ -58,7 +58,7 @@ kubernetes:
   insecureSkipVerify: false
   events: false                # See "Events".
 sync:
-  debounce: 1s                 # Sync when no change arrived for this long,
+  debounce: 1s                 # Sync when no resource changed for this long,
   maxDelay: 10s                # but at the latest after this time.
 downloads:                     # See "Downloads".
   enabled: true

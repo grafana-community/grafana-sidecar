@@ -57,9 +57,9 @@ type Sources interface {
 
 // Engine runs all provisioners in a single loop. Changes only mark a
 // provisioner as dirty. Once they calm down, the loop stages the complete
-// current state of all dirty provisioners and then publishes it. A burst of
-// changes therefore leads to one reload, and a change that is missed or fails
-// is made up for by the next sync.
+// current state of all dirty provisioners and then publishes it in order. A
+// burst of changes therefore leads to one reload, and a change that is missed
+// or fails is made up for by the next sync.
 type Engine struct {
 	debounce time.Duration
 	maxDelay time.Duration
@@ -323,8 +323,10 @@ func (e *Engine) allSynced() bool {
 func (e *Engine) round(ctx context.Context, now time.Time) time.Time {
 	var due []*unit
 
+	calm := e.calmAt()
+
 	for _, u := range e.units {
-		if at, ok := u.dueAt(e.debounce, e.maxDelay); ok && !at.After(now) {
+		if at, ok := u.dueAt(calm); ok && !at.After(now) {
 			due = append(due, u)
 		}
 	}
@@ -343,12 +345,29 @@ func (e *Engine) round(ctx context.Context, now time.Time) time.Time {
 		}
 	}
 
+	unavailable := false
+
 	for _, u := range due {
 		if ctx.Err() != nil {
 			return time.Time{}
 		}
 
-		e.finish(u, e.publish(ctx, u))
+		err := e.publish(ctx, u)
+		e.finish(u, err)
+
+		if errors.Is(err, errUnavailable) {
+			unavailable = true
+		}
+	}
+
+	if unavailable {
+		// Grafana can come back with an empty database. Then a provisioner must
+		// not run before those it depends on.
+		for _, u := range e.units {
+			if u.isStaged() {
+				u.retryAt = e.blockedUntil
+			}
+		}
 	}
 
 	if !time.Now().Before(e.blockedUntil) {
@@ -414,7 +433,7 @@ func (e *Engine) publish(ctx context.Context, u *unit) error {
 		e.block(unavailableBackoff)
 		u.logger.Warn("Grafana is not reachable, waiting for it", "error", err, "retryIn", e.blockBackoff.String())
 
-		return errBlocked
+		return errUnavailable
 	default:
 		return err
 	}
@@ -429,6 +448,9 @@ func (e *Engine) block(limit time.Duration) {
 // errBlocked means that Grafana can't be used at the moment. The reason has
 // been logged.
 var errBlocked = errors.New("grafana can't be used")
+
+// errUnavailable is the errBlocked of a Grafana that is not reachable.
+var errUnavailable = fmt.Errorf("%w: not reachable", errBlocked)
 
 func (e *Engine) finish(u *unit, publishErr error) {
 	now := time.Now()
@@ -458,13 +480,51 @@ func (e *Engine) finish(u *unit, publishErr error) {
 func (e *Engine) next() time.Time {
 	var next time.Time
 
+	calm := e.calmAt()
+
 	for _, u := range e.units {
-		if at, ok := u.dueAt(e.debounce, e.maxDelay); ok && (next.IsZero() || at.Before(next)) {
+		if at, ok := u.dueAt(calm); ok && (next.IsZero() || at.Before(next)) {
 			next = at
 		}
 	}
 
 	return next
+}
+
+// calmAt returns when the changes of all provisioners have calmed down, or zero
+// if there are none. It is the same time for all of them, because resources that
+// depend on each other often change together.
+func (e *Engine) calmAt() time.Time {
+	var first, last time.Time
+
+	for _, u := range e.units {
+		u.mu.Lock()
+
+		// The first sync doesn't wait for changes.
+		isFirst := !u.staged && u.retryAt.IsZero()
+		if u.synced && !isFirst && !u.firstDirty.IsZero() {
+			if first.IsZero() || u.firstDirty.Before(first) {
+				first = u.firstDirty
+			}
+
+			if u.lastDirty.After(last) {
+				last = u.lastDirty
+			}
+		}
+
+		u.mu.Unlock()
+	}
+
+	if first.IsZero() {
+		return time.Time{}
+	}
+
+	calm := last.Add(e.debounce)
+	if limit := first.Add(e.maxDelay); limit.Before(calm) {
+		return limit
+	}
+
+	return calm
 }
 
 func (u *unit) isSynced() bool {
@@ -505,7 +565,9 @@ func (u *unit) needsStage(now time.Time) bool {
 	return !u.staged || u.stageErr != nil || !u.firstDirty.IsZero() || (!u.resyncAt.IsZero() && !u.resyncAt.After(now))
 }
 
-func (u *unit) dueAt(debounce, maxDelay time.Duration) (time.Time, bool) {
+// dueAt returns when to run. While changes arrive, retries and resyncs also wait
+// until calm, so that they don't overtake a change they depend on.
+func (u *unit) dueAt(calm time.Time) (time.Time, bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 
@@ -513,30 +575,28 @@ func (u *unit) dueAt(debounce, maxDelay time.Duration) (time.Time, bool) {
 		return time.Time{}, false
 	}
 
-	var due time.Time
-
-	add := func(at time.Time) {
-		if !at.IsZero() && (due.IsZero() || at.Before(due)) {
-			due = at
-		}
-	}
-
-	add(u.retryAt)
-	add(u.resyncAt)
-
 	// The first sync is always due: nothing else is known to arrive.
 	if !u.staged && u.retryAt.IsZero() {
 		return time.Unix(0, 0), true
 	}
 
-	if !u.firstDirty.IsZero() {
-		at := u.lastDirty.Add(debounce)
-		if limit := u.firstDirty.Add(maxDelay); limit.Before(at) {
-			at = limit
-		}
-
-		add(at)
+	due := u.retryAt
+	if due.IsZero() || (!u.resyncAt.IsZero() && u.resyncAt.Before(due)) {
+		due = u.resyncAt
 	}
 
-	return due, !due.IsZero()
+	// Without calm, the change has just arrived and has woken up the loop.
+	if !u.firstDirty.IsZero() && !calm.IsZero() && (due.IsZero() || calm.Before(due)) {
+		due = calm
+	}
+
+	if due.IsZero() {
+		return time.Time{}, false
+	}
+
+	if due.Before(calm) {
+		due = calm
+	}
+
+	return due, true
 }
