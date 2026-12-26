@@ -89,11 +89,10 @@ Settings of every provisioner:
 | `datasources`    | `grafana_datasource`     | `/etc/grafana/provisioning/datasources`    |
 | `plugins`        | `grafana_plugin`         | `/etc/grafana/provisioning/plugins`        |
 | `access-control` | `grafana_access_control` | `/etc/grafana/provisioning/access-control` |
-| `notifiers`      | `grafana_notifier`       | `/etc/grafana/provisioning/notifiers`      |
 | `alerting`       | `grafana_alert`          | `/etc/grafana/provisioning/alerting`       |
 | `dashboards` with `target: files` | `grafana_dashboard` | `/tmp/dashboards`              |
 
-`access-control` needs Grafana Enterprise, and `notifiers` needs a Grafana version that still has legacy alerting.
+`access-control` needs Grafana Enterprise.
 
 | Setting              | Default                        | Description                                                            |
 |----------------------|--------------------------------|------------------------------------------------------------------------|
@@ -135,6 +134,7 @@ provisioners:
 | `target`             | `api`                          | `files` writes files instead, see below.                               |
 | `folder`             |                                | Folder in Grafana, such as `Team/Service`. The default is the top level. |
 | `folderAnnotation`   | `k8s-sidecar-target-directory` | Annotation of a resource with another folder, relative to `folder`, or from the top level if it starts with `/`. |
+| `folderBase`         | `/tmp/dashboards`              | Removed from absolute paths, so that annotations for k8s-sidecar work: `/tmp/dashboards/Team` is the same as `Team`. |
 | `folderPerNamespace` | `false`                        | Put dashboards into a subfolder named after the namespace.             |
 | `prune`              | `true`                         | Delete dashboards whose source was removed.                            |
 | `resyncInterval`     | `10m`                          | How often to look for dashboards that somebody else changed or deleted. |
@@ -145,6 +145,7 @@ provisioners:
 - If a dashboard becomes invalid or can't be downloaded, the last version stays in Grafana.
 - Dashboards appear shortly after Grafana has started, because the API has to be up.
 - When Grafana comes back after an outage, all dashboards are checked again, in case it lost its database.
+- A refresh interval below `min_refresh_interval` of Grafana is raised to it.
 - Dashboards with an old `schemaVersion` work. Grafana migrates them, so it doesn't validate them against its schema.
 
 With `target: files`, the dashboards are [written to files](#provisioners-that-write-files) as with k8s-sidecar. Grafana
@@ -477,6 +478,7 @@ deletes the dashboards of a removed provider when it starts, and the sidecar the
 Different on purpose:
 
 - The folder annotation can't point outside of `folder` and `additionalFolders`.
+- There are no notifiers, because Grafana has removed legacy alerting.
 - `ENABLE_5XX` is gone. Only a successful download replaces a file.
 - `REQ_METHOD` and `REQ_PAYLOAD` are gone, because Grafana's reload endpoints don't need them.
 - `SCRIPT` is gone. The image has no shell or other tools that a script could use.

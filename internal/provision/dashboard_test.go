@@ -30,7 +30,10 @@ func TestConvertDashboard(t *testing.T) {
 		in, want  string
 	}{
 		"unchanged": {in: raw, want: raw},
-		"base64":    {config.Dashboard{Base64: true}, base64.StdEncoding.EncodeToString([]byte(raw)) + "\n", raw},
+		"trailing text": {
+			config.Dashboard{Title: "New"}, `{"title":"Old"}` + "\n}\n", `{"title":"New"}`,
+		},
+		"base64": {config.Dashboard{Base64: true}, base64.StdEncoding.EncodeToString([]byte(raw)) + "\n", raw},
 		"title": {
 			config.Dashboard{Title: `A "new" & <title>`},
 			`{"title":"Old","panels":[{"title":"Old"}]}`,
@@ -60,7 +63,7 @@ func TestConvertDashboard(t *testing.T) {
 		})
 	}
 
-	for _, in := range []string{"", "null", "[]", "<html>", `{} {}`} {
+	for _, in := range []string{"", "null", "[]", "<html>", "{"} {
 		_, err := convertDashboard(&config.Dashboard{}, []byte(in))
 		require.Error(t, err, in)
 	}

@@ -65,10 +65,6 @@ func convertDashboard(d *config.Dashboard, raw []byte) ([]byte, error) {
 		return nil, errNotJSON
 	}
 
-	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
-		return nil, errors.New("content is not a single JSON object")
-	}
-
 	if d.Title == "" && d.Datasource == "" && len(d.Inputs) == 0 {
 		return raw, nil
 	}

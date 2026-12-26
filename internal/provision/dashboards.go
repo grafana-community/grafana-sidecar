@@ -1,8 +1,10 @@
 package provision
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -126,8 +128,16 @@ func NewDashboards(
 }
 
 // folder returns the path of a folder, which is relative to the configured one
-// unless it starts with a slash.
+// unless it starts with a slash. An absolute path below FolderBase is where
+// k8s-sidecar would have written the file, so it is relative as well.
 func (d *Dashboards) folder(dir string) string {
+	if path.IsAbs(dir) {
+		base := strings.TrimSuffix(path.Clean(d.cfg.FolderBase), "/")
+		if rest, ok := strings.CutPrefix(path.Clean(dir)+"/", base+"/"); ok {
+			dir = rest
+		}
+	}
+
 	if !path.IsAbs(dir) {
 		dir = path.Join("/", d.cfg.Folder, dir)
 	}
@@ -380,6 +390,7 @@ func (d *Dashboards) applyAll(ctx context.Context, existing map[string]*metav1.P
 		changed bool
 		folders *folderTree
 		reader  objectReader
+		refresh string
 	)
 
 	plurals := map[schema.GroupVersionKind]string{}
@@ -433,6 +444,21 @@ func (d *Dashboards) applyAll(ctx context.Context, existing map[string]*metav1.P
 		manifest.SetAnnotations(annotations)
 
 		applied, err := d.manifests.apply(ctx, manifest, sum, plurals)
+		if isRefreshTooLow(err) {
+			if refresh == "" {
+				var refreshErr error
+				if refresh, refreshErr = d.manifests.grafana.MinRefreshInterval(ctx); refreshErr != nil {
+					err = errors.Join(err, refreshErr)
+				}
+			}
+
+			if refresh != "" && setRefresh(manifest, refresh) {
+				d.logger.Warn("Raising the refresh interval to the minimum of Grafana", "uid", name, "interval", refresh)
+
+				applied, err = d.manifests.apply(ctx, manifest, sum, plurals)
+			}
+		}
+
 		changed = changed || applied
 
 		if isFatal(err) {
@@ -445,6 +471,31 @@ func (d *Dashboards) applyAll(ctx context.Context, existing map[string]*metav1.P
 	}
 
 	return changed, joinErrors(errs)
+}
+
+// isRefreshTooLow reports whether Grafana rejected a dashboard because of
+// min_refresh_interval. It has no error code of its own.
+func isRefreshTooLow(err error) bool {
+	return apierrors.IsBadRequest(err) && strings.Contains(err.Error(), "refresh interval is too low")
+}
+
+// setRefresh changes the refresh interval, which Grafana does on its own for
+// dashboards from files. It returns false if there is none.
+func setRefresh(manifest *unstructured.Unstructured, interval string) bool {
+	spec, _, _ := unstructured.NestedFieldNoCopy(manifest.Object, "spec") //nolint:errcheck // Checked below.
+
+	content, ok := spec.(map[string]any)
+	if !ok {
+		return false
+	}
+
+	for _, field := range [][]string{{"refresh"}, {"timeSettings", "autoRefresh"}} {
+		if old, _, _ := unstructured.NestedString(content, field...); old != "" { //nolint:errcheck // Same as a missing one.
+			return unstructured.SetNestedField(content, interval, field...) == nil
+		}
+	}
+
+	return false
 }
 
 // names returns the UIDs of all dashboards. Those of the same object follow each
@@ -614,8 +665,14 @@ func isDashboardObject(content map[string]any) bool {
 
 // decodeDashboard returns numbers in the types that unstructured objects need.
 func decodeDashboard(raw []byte) (map[string]any, error) {
+	// Like Grafana, ignore what follows the first object.
+	var object stdjson.RawMessage
+	if err := stdjson.NewDecoder(bytes.NewReader(raw)).Decode(&object); err != nil {
+		return nil, errNotJSON
+	}
+
 	content := &unstructured.Unstructured{}
-	if err := json.Unmarshal(raw, &content.Object); err != nil || content.Object == nil {
+	if err := json.Unmarshal(object, &content.Object); err != nil || content.Object == nil {
 		return nil, errNotJSON
 	}
 

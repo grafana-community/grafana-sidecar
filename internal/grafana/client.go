@@ -210,6 +210,17 @@ func do(ctx context.Context, client *http.Client, method, baseURL, path string, 
 	return nil
 }
 
+// MinRefreshInterval returns the setting min_refresh_interval, such as "5s".
+func (c *Client) MinRefreshInterval(ctx context.Context) (string, error) {
+	var settings struct {
+		MinRefreshInterval string `json:"minRefreshInterval"`
+	}
+
+	err := do(ctx, c.http, http.MethodGet, c.baseURL, "/api/frontend/settings", &settings)
+
+	return settings.MinRefreshInterval, err
+}
+
 // PreferredVersion returns the version Grafana prefers for an API group, or ""
 // if it doesn't serve the group.
 func (c *Client) PreferredVersion(ctx context.Context, group string) (string, error) {

@@ -90,8 +90,14 @@ func createObjects(t *testing.T, client kubernetes.Interface) {
 	inFolder := configMap("api", "grafana_dashboard", "api.json", dashboard("api"))
 	inFolder.Annotations = map[string]string{"k8s-sidecar-target-directory": "Team/Sub"}
 
+	// Made for k8s-sidecar, with things that only file provisioning accepts.
+	compat := configMap("compat", "grafana_dashboard", "compat.json",
+		`{"uid": "compat", "title": "Compat", "schemaVersion": 41, "refresh": "2s"}`+"\n}\n")
+	compat.Annotations = map[string]string{"k8s-sidecar-target-directory": "/tmp/dashboards/Security"}
+
 	for _, cm := range []*corev1.ConfigMap{
 		inFolder,
+		compat,
 		configMap("v2", "grafana_dashboard", "v2.json", readFile(t, "dashboard-v2.json")),
 		// Old dashboards don't match the schema of the API.
 		configMap("old", "grafana_dashboard", "old.json", `{"uid": "old", "title": "Old", "schemaVersion": 16,
@@ -189,6 +195,7 @@ func TestSidecar(t *testing.T) {
 	t.Run("dashboards", func(t *testing.T) {
 		p.eventually(t, "/api/dashboards/uid/api", `"folderTitle":"Sub"`)
 		p.eventually(t, "/api/dashboards/uid/old")
+		p.eventually(t, "/api/dashboards/uid/compat", `"folderTitle":"Security"`, `"refresh":"5s"`)
 		p.eventually(t, "/api/dashboards/uid/gz")
 		p.eventually(t, "/api/dashboards/uid/name", `"datasource":"E2E"`)
 		p.eventually(t, "/apis/dashboard.grafana.app/v2/namespaces/default/dashboards/v2", `"title":"V2"`)

@@ -31,7 +31,6 @@ const (
 	TypeDatasources   Type = "datasources"
 	TypePlugins       Type = "plugins"
 	TypeAccessControl Type = "access-control"
-	TypeNotifiers     Type = "notifiers"
 	TypeAlerting      Type = "alerting"
 	TypeDashboards    Type = "dashboards"
 	// TypeManifests applies Grafana API objects instead of writing files.
@@ -71,7 +70,7 @@ var alertingResources = []GroupKind{
 // typeOrder is the order in which provisioners are handled. It follows Grafana,
 // which provisions data sources first and dashboards last at startup.
 var typeOrder = []Type{
-	TypeDatasources, TypePlugins, TypeAccessControl, TypeNotifiers, TypeAlerting, TypeDashboards,
+	TypeDatasources, TypePlugins, TypeAccessControl, TypeAlerting, TypeDashboards,
 	TypeManifests, TypeRepositories,
 }
 
@@ -88,9 +87,6 @@ var fileTypes = map[Type]fileDefaults{
 	},
 	TypeAccessControl: {
 		"grafana_access_control", "/etc/grafana/provisioning/access-control", "/api/admin/provisioning/access-control/reload",
-	},
-	TypeNotifiers: {
-		"grafana_notifier", "/etc/grafana/provisioning/notifiers", "/api/admin/provisioning/notifications/reload",
 	},
 	TypeAlerting: {
 		"grafana_alert", "/etc/grafana/provisioning/alerting", "/api/admin/provisioning/alerting/reload",
@@ -209,6 +205,9 @@ type Provisioner struct {
 	Folder             string `json:"folder"`
 	FolderAnnotation   string `json:"folderAnnotation"`
 	FolderPerNamespace bool   `json:"folderPerNamespace"`
+	// FolderBase is removed from absolute paths. It is only for dashboards that
+	// use TargetAPI, because these paths were made for files on disk.
+	FolderBase string `json:"folderBase"`
 
 	// Settings of provisioners that write files.
 	AdditionalFolders []string `json:"additionalFolders"`
@@ -377,6 +376,10 @@ func (p *Provisioner) setDefaults(podNamespace string) {
 	if p.Type == TypeDashboards {
 		setDefault(&p.Target, TargetAPI)
 		setDefault(&p.FolderAnnotation, DefaultFolderAnnotation)
+
+		if p.Target == TargetAPI {
+			setDefault(&p.FolderBase, fileTypes[TypeDashboards].folder)
+		}
 	}
 
 	if p.Type == TypeAlerting {
@@ -575,6 +578,10 @@ func (p *Provisioner) validateFiles() []error {
 		errs = append(errs, fmt.Errorf("reload.path %q must start with /", p.Reload.Path))
 	}
 
+	if p.FolderBase != "" {
+		errs = append(errs, errors.New("folderBase is only supported for dashboards with target: api"))
+	}
+
 	if p.Organization != (Organization{}) {
 		errs = append(errs, errors.New("organization is only supported with the API, use the orgId in the files instead"))
 	}
@@ -656,7 +663,7 @@ func (p *Provisioner) validateManifests() []error {
 		}
 	}
 
-	if p.Folder != "" || p.FolderAnnotation != "" || p.FolderPerNamespace {
+	if p.Folder != "" || p.FolderAnnotation != "" || p.FolderPerNamespace || p.FolderBase != "" {
 		errs = append(errs, fmt.Errorf("folder settings are not supported for type %s", p.Type))
 	}
 
@@ -677,6 +684,10 @@ func (p *Provisioner) validateAPI() []error {
 
 	if len(p.AdditionalFolders) > 0 || p.UniqueFilenames || p.FileMode != "" || p.Reload != (Reload{}) {
 		errs = append(errs, errors.New("file settings are only supported for provisioners that write files"))
+	}
+
+	if p.Type == TypeDashboards && !filepath.IsAbs(p.FolderBase) {
+		errs = append(errs, fmt.Errorf("folderBase %q must be an absolute path", p.FolderBase))
 	}
 
 	if p.Type == TypeDashboards && len(p.Resources) > 0 {

@@ -57,6 +57,8 @@ type API interface {
 	ResourceName(ctx context.Context, group, version, kind string) (string, error)
 	Dynamic() dynamic.Interface
 	Metadata() metadata.Interface
+	// MinRefreshInterval returns the lowest refresh interval of a dashboard.
+	MinRefreshInterval(ctx context.Context) (string, error)
 }
 
 // Manifests applies Grafana API objects found in resources. Objects it created

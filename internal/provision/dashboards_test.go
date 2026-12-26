@@ -204,7 +204,11 @@ func TestDashboardsFolderSettings(t *testing.T) {
 		p.Folder, p.FolderPerNamespace = "Base", true
 	})
 
-	for annotation, want := range map[string]string{"": "Base/ns", "x/y": "Base/ns/x/y", "/top": "top", "../../..": ""} {
+	for annotation, want := range map[string]string{
+		"": "Base/ns", "x/y": "Base/ns/x/y", "/top": "top", "../../..": "",
+		// Paths for k8s-sidecar.
+		"/tmp/dashboards/x/y": "Base/x/y", "/tmp/dashboards": "Base", "/tmp/dashboards/": "Base", "/tmp/dashboardsx": "tmp/dashboardsx",
+	} {
 		obj := inFolder("a", annotation, nil)
 		sources := d.read(&obj, kube.Content{Text: map[string]string{"a.json": "{}"}})
 		require.Len(t, sources, 1)
@@ -535,4 +539,83 @@ func TestDashboardsInvalidDownload(t *testing.T) {
 
 	assert.False(t, syncDashboards(t, newDashboards(t, client, nil), source))
 	assert.Len(t, listNames(t, client, dashboards), 1)
+}
+
+func TestDashboardsFolderBase(t *testing.T) {
+	t.Parallel()
+
+	for base, want := range map[string]string{"/var/lib": "grafana/x", "/": "var/lib/grafana/x"} {
+		d := newDashboards(t, newDashboardClient(), func(p *config.Provisioner) { p.FolderBase = base })
+		assert.Equal(t, want, d.folder("/var/lib/grafana/x"))
+	}
+}
+
+func TestDashboardsRefreshInterval(t *testing.T) {
+	t.Parallel()
+
+	client := newDashboardClient()
+	d := newDashboards(t, client, nil)
+
+	reject := func(action clienttesting.Action) (bool, runtime.Object, error) {
+		create, ok := action.(clienttesting.CreateAction)
+		require.True(t, ok)
+
+		obj, ok := create.GetObject().(*unstructured.Unstructured)
+		require.True(t, ok)
+
+		classic, _, _ := unstructured.NestedString(obj.Object, "spec", "refresh")
+		v2, _, _ := unstructured.NestedString(obj.Object, "spec", "timeSettings", "autoRefresh")
+
+		if classic == "2s" || v2 == "2s" {
+			return true, nil, apierrors.NewBadRequest("Dashboard refresh interval is too low")
+		}
+
+		return false, nil, nil
+	}
+	client.PrependReactor("create", "dashboards", reject)
+	client.PrependReactor("update", "dashboards", reject)
+
+	data := map[string]string{
+		"a.json": `{"uid":"a","title":"A","refresh":"2s"}`,
+		"b.json": `{"uid":"b","title":"B","refresh":"1m"}`,
+		"c.json": `{"apiVersion":"dashboard.grafana.app/v1","kind":"Dashboard","metadata":{"name":"c"},` +
+			`"spec":{"title":"C","timeSettings":{"autoRefresh":"2s"}}}`,
+	}
+	require.True(t, syncDashboards(t, d, object("a", data)))
+
+	got := listNames(t, client, dashboards)
+	assert.Equal(t, map[string]any{"title": "A", "refresh": "5s"}, got["a"].Object["spec"])
+	assert.Equal(t, map[string]any{"title": "B", "refresh": "1m"}, got["b"].Object["spec"])
+	assert.Equal(t, map[string]any{"title": "C", "timeSettings": map[string]any{"autoRefresh": "5s"}}, got["c"].Object["spec"])
+
+	assert.False(t, syncDashboards(t, d, object("a", data)), "it is not sent again")
+
+	data["a.json"] = `{"uid":"a","title":"A2","refresh":"2s"}`
+
+	require.True(t, syncDashboards(t, d, object("a", data)))
+	assert.Equal(t, map[string]any{"title": "A2", "refresh": "5s"}, listNames(t, client, dashboards)["a"].Object["spec"])
+}
+
+func TestDashboardsRefreshIntervalIsUnknown(t *testing.T) {
+	t.Parallel()
+
+	client := newDashboardClient()
+	d := newDashboards(t, client, nil)
+	failOn(client, "create", "dashboards", apierrors.NewBadRequest("Dashboard refresh interval is too low"))
+
+	// Nothing to change.
+	require.NoError(t, d.Stage(t.Context(), []kube.Object{object("a", map[string]string{"a.json": `{"title":"A"}`})}))
+
+	_, err := d.Publish(t.Context())
+	require.ErrorContains(t, err, "too low")
+}
+
+func TestDashboardsTrailingText(t *testing.T) {
+	t.Parallel()
+
+	client := newDashboardClient()
+	syncDashboards(t, newDashboards(t, client, nil), object("a", map[string]string{
+		"a.json": `{"uid":"a","title":"A"}` + "\n}\n",
+	}))
+	assert.Equal(t, map[string]any{"title": "A"}, listNames(t, client, dashboards)["a"].Object["spec"])
 }
