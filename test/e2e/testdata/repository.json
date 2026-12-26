@@ -1,0 +1,14 @@
+{
+  "apiVersion": "provisioning.grafana.app/v0alpha1",
+  "kind": "Repository",
+  "metadata": {"name": "other"},
+  "spec": {
+    "title": "Other",
+    "type": "github",
+    "connection": {"name": "e2e"},
+    "github": {"url": "https://github.com/example/other", "branch": "main"},
+    "webhook": {"disabled": true},
+    "sync": {"enabled": false, "target": "folder", "intervalSeconds": 60},
+    "workflows": []
+  }
+}

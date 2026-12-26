@@ -7,3 +7,9 @@ provisioners:
   - type: dashboards
     name: dashboard-files
     labelSelector: grafana_dashboard_file
+  - type: manifests
+    resources:
+      - group: folder.grafana.app
+        kind: Folder
+  - type: repositories
+    resyncInterval: 1s

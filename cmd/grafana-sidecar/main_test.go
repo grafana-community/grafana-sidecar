@@ -77,7 +77,7 @@ func (c *cluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // setup returns the cluster, the folder for dashboards and the path of a
-// configuration with a provisioner for them.
+// configuration with a provisioner for files and one for the API.
 func setup(t *testing.T, grafanaURL string) (c *cluster, folder, configFile string) {
 	t.Helper()
 
@@ -97,6 +97,9 @@ grafana: {url: %q}
 sync: {debounce: 10ms}
 provisioners:
   - {type: dashboards, folder: %q, labelSelector: files, resource: configmap, method: poll, pollInterval: 1s}
+  - {type: manifests, name: api, labelSelector: api, resource: configmap, method: poll, pollInterval: 1s,
+     resources: [{group: folder.grafana.app, kind: Folder}]}
+  - {type: repositories, method: poll, pollInterval: 1s}
 `, grafanaURL, folder), 0o600))
 
 	t.Setenv("KUBECONFIG", kubeconfig)
@@ -153,11 +156,16 @@ func TestHandover(t *testing.T) {
 		requests = map[string]int{}
 	)
 
-	grafana := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+	// This Grafana serves none of the kinds.
+	grafana := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 
 		requests[r.URL.Path]++
+
+		if strings.HasPrefix(r.URL.Path, "/apis/") {
+			w.WriteHeader(http.StatusNotFound)
+		}
 	}))
 	t.Cleanup(grafana.Close)
 
@@ -172,15 +180,19 @@ func TestHandover(t *testing.T) {
 
 	c, folder, configFile := setup(t, grafana.URL)
 	c.set("files", "1")
+	c.set("api", `{apiVersion: folder.grafana.app/v1, kind: Folder, metadata: {name: a}}`)
 
 	var out bytes.Buffer
 
 	require.NoError(t, run(t.Context(), []string{"--config.file=" + configFile, "--once"}, &out))
 	assertFile(t, "1", folder, "x.json")
 	assert.Empty(t, requests, "the init container must not need Grafana")
+	assert.Equal(t, 2, strings.Count(out.String(), "Skipping provisioner"))
 
 	stop := start(t, configFile)
 
+	require.Eventually(t, func() bool { return count("/apis/folder.grafana.app/v1") > 0 }, 10*time.Second, 10*time.Millisecond,
+		"the normal container does what the init container skipped")
 	assert.Zero(t, count(reload), "nothing has changed")
 
 	c.set("files", "2")

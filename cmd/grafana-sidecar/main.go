@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"slices"
 	"syscall"
 	"time"
 
@@ -125,22 +126,36 @@ func newEngine(
 		p := &cfg.Provisioners[i]
 		log := logger.With("provisioner", p.Name)
 
-		var reloader provision.Reloader
-		if !once {
-			reloader = grafanaClient
+		var provisioner sidecar.Provisioner
+
+		switch {
+		case !p.WritesFiles() && once:
+			log.Info("Skipping provisioner, because it needs a running Grafana")
+			continue
+		case !p.WritesFiles():
+			provisioner = provision.NewManifests(p, grafanaClient, log)
+		default:
+			var reloader provision.Reloader
+			if !once {
+				reloader = grafanaClient
+			}
+
+			if provisioner, err = provision.NewFiles(p, reloader, log); err != nil {
+				return nil, fmt.Errorf("provisioner %s: %w", p.Name, err)
+			}
 		}
 
-		provisioner, err := provision.NewFiles(p, reloader, log)
-		if err != nil {
-			return nil, fmt.Errorf("provisioner %s: %w", p.Name, err)
-		}
-
-		err = engine.Add(p.Name, provisioner, log, func(onChange, onError func()) (sidecar.Sources, error) {
+		err := engine.Add(p.Name, provisioner, log, func(onChange, onError func()) (sidecar.Sources, error) {
 			return kube.NewSources(kubeClient, p, log, onChange, onError)
 		})
 		if err != nil {
 			return nil, fmt.Errorf("provisioner %s: %w", p.Name, err)
 		}
+	}
+
+	// Grafana reads files itself when it starts.
+	if slices.ContainsFunc(cfg.Provisioners, func(p config.Provisioner) bool { return !p.WritesFiles() }) {
+		engine.CheckGrafana(grafanaClient.Health)
 	}
 
 	return engine, nil
