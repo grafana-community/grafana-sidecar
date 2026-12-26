@@ -26,6 +26,7 @@ type fakeProvisioner struct {
 	fixture    *fixture
 	stageErr   error
 	publishErr error
+	resync     time.Duration
 }
 
 func (f *fakeProvisioner) Stage(context.Context, []kube.Object) error {
@@ -35,6 +36,8 @@ func (f *fakeProvisioner) Stage(context.Context, []kube.Object) error {
 func (f *fakeProvisioner) Publish(context.Context) (bool, error) {
 	return true, f.fixture.record("publish "+f.name, &f.publishErr)
 }
+
+func (f *fakeProvisioner) Resync() time.Duration { return f.resync }
 
 type fakeSources struct {
 	synced   atomic.Bool
@@ -271,6 +274,19 @@ func TestStageErrors(t *testing.T) {
 	})
 }
 
+func TestResync(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture()
+		a, _ := f.add(t, "a")
+		a.resync = time.Minute
+		wait := f.run(t)
+		wait(time.Second)
+
+		assert.Equal(t, []string{"stage a", "publish a", "stage a", "publish a"}, wait(2*time.Minute))
+	})
+}
+
 func TestRunOnce(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -307,6 +323,32 @@ func TestServer(t *testing.T) {
 	ready = true
 
 	assert.Equal(t, http.StatusOK, status("/healthz"))
+}
+
+func TestEngineSyncsAfterOutage(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture()
+		f.add(t, "a")
+
+		var down atomic.Bool
+
+		f.engine.CheckGrafana(func(context.Context) error {
+			if down.Load() {
+				return errors.New("down")
+			}
+
+			return nil
+		})
+
+		after := f.run(t)
+		assert.Equal(t, []string{"stage a", "publish a"}, after(time.Minute))
+		down.Store(true)
+		assert.Empty(t, after(time.Minute))
+		down.Store(false)
+		assert.Equal(t, []string{"stage a", "publish a"}, after(time.Minute))
+	})
 }
 
 func TestAddFails(t *testing.T) {

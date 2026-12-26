@@ -29,7 +29,7 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 		}, []string{provisionerName, "result"}),
 		publishes: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace, Name: "publishes_total",
-			Help: "Number of times Grafana was reloaded.",
+			Help: "Number of times Grafana was changed, by a reload or by applying manifests.",
 		}, []string{provisionerName, "result"}),
 		lastSuccess: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: namespace, Name: "last_success_timestamp_seconds",

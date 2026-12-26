@@ -27,6 +27,9 @@ const (
 	// that they are handled in order.
 	initialWait  = 10 * time.Second
 	syncedPeriod = 50 * time.Millisecond
+
+	checkInterval = 3 * time.Second
+	checkTimeout  = 5 * time.Second
 )
 
 // Provisioner brings a complete set of resources to Grafana.
@@ -36,6 +39,8 @@ type Provisioner interface {
 	// Publish makes Grafana use what was staged. It does nothing if Grafana is
 	// up to date and returns whether it changed something.
 	Publish(ctx context.Context) (bool, error)
+	// Resync returns how often to run without a change, or 0 for never.
+	Resync() time.Duration
 }
 
 // Sources provides the resources of a provisioner.
@@ -58,6 +63,7 @@ type Engine struct {
 
 	units []*unit
 	wake  chan struct{}
+	check func(ctx context.Context) error
 
 	// blockedUntil is set if no request to Grafana can succeed, no matter for
 	// which provisioner.
@@ -72,9 +78,10 @@ type unit struct {
 	logger      *slog.Logger
 
 	// Only used by the loop.
-	retryAt time.Time
-	backoff time.Duration
-	restage bool
+	retryAt  time.Time
+	backoff  time.Duration
+	resyncAt time.Time
+	restage  bool
 
 	mu         sync.Mutex
 	synced     bool
@@ -119,6 +126,42 @@ func (e *Engine) Add(
 	return nil
 }
 
+// CheckGrafana makes Run call check regularly and sync everything again after an
+// outage, because Grafana can lose its database when it restarts.
+func (e *Engine) CheckGrafana(check func(ctx context.Context) error) { e.check = check }
+
+func (e *Engine) runChecks(ctx context.Context) {
+	ticker := time.NewTicker(checkInterval)
+	defer ticker.Stop()
+
+	down := false
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+
+		checkCtx, cancel := context.WithTimeout(ctx, checkTimeout)
+		err := e.check(checkCtx)
+
+		cancel()
+
+		if err == nil && down {
+			e.logger.Info("Grafana is back, syncing everything again")
+
+			for _, u := range e.units {
+				u.markDirty(time.Now())
+			}
+
+			e.notify()
+		}
+
+		down = err != nil
+	}
+}
+
 func (e *Engine) notify() {
 	select {
 	case e.wake <- struct{}{}:
@@ -146,6 +189,13 @@ func (e *Engine) Ready() bool {
 func (e *Engine) Run(ctx context.Context) {
 	stop := e.start(ctx)
 	defer stop()
+
+	if e.check != nil {
+		var wg sync.WaitGroup
+		defer wg.Wait()
+
+		wg.Go(func() { e.runChecks(ctx) })
+	}
 
 	e.waitForSync(ctx, initialWait)
 
@@ -265,7 +315,7 @@ func (e *Engine) round(ctx context.Context, now time.Time) time.Time {
 	stageErrs := make([]error, len(due))
 	for i, u := range due {
 		// If only Grafana failed, the last stage is still good.
-		if u.needsStage() {
+		if u.needsStage(now) {
 			stageErrs[i] = e.stage(ctx, u)
 		}
 	}
@@ -362,6 +412,11 @@ func (e *Engine) finish(u *unit, stageErr, publishErr error) {
 
 	u.restage = stageErr != nil
 
+	u.resyncAt = time.Time{}
+	if resync := u.provisioner.Resync(); resync > 0 {
+		u.resyncAt = now.Add(resync)
+	}
+
 	if stageErr == nil && publishErr == nil {
 		u.retryAt, u.backoff = time.Time{}, 0
 
@@ -413,11 +468,11 @@ func (u *unit) clearDirty() {
 	u.firstDirty, u.lastDirty = time.Time{}, time.Time{}
 }
 
-func (u *unit) needsStage() bool {
+func (u *unit) needsStage(now time.Time) bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 
-	return !u.staged || u.restage || !u.firstDirty.IsZero()
+	return !u.staged || u.restage || !u.firstDirty.IsZero() || (!u.resyncAt.IsZero() && !u.resyncAt.After(now))
 }
 
 func (u *unit) dueAt(debounce, maxDelay time.Duration) (time.Time, bool) {
@@ -437,6 +492,7 @@ func (u *unit) dueAt(debounce, maxDelay time.Duration) (time.Time, bool) {
 	}
 
 	add(u.retryAt)
+	add(u.resyncAt)
 
 	// The first sync is always due: nothing else is known to arrive.
 	if !u.staged && u.retryAt.IsZero() {

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/grafana-community/grafana-sidecar/internal/config"
 	"github.com/grafana-community/grafana-sidecar/internal/files"
@@ -221,6 +222,9 @@ func (f *Files) Publish(ctx context.Context) (bool, error) {
 
 	return reload, nil
 }
+
+// Resync returns 0, because files only change together with a resource.
+func (f *Files) Resync() time.Duration { return 0 }
 
 // PartialError means that some resources could not be used, but the others were.
 type PartialError struct{ Err error }

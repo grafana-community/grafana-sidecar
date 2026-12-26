@@ -221,7 +221,7 @@ func startPod(t *testing.T) *pod {
 	}
 
 	// Without native sidecars, an init container has to write the files. It
-	// can't wait for Grafana.
+	// can't wait for Grafana, although the configuration also needs its API.
 	once := sidecar(testcontainers.WithCmdArgs("--once"), testcontainers.WithWaitStrategy(wait.ForExit()))
 	logOnFailure(t, "init container", once)
 
