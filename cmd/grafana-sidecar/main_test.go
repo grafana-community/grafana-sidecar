@@ -188,7 +188,7 @@ func TestHandover(t *testing.T) {
 	assert.Empty(t, requests, "the init container must not need Grafana")
 	assert.Equal(t, 2, strings.Count(out.String(), "Skipping provisioner"))
 
-	stop, address := start(t, configFile)
+	stop := start(t, configFile)
 
 	require.Eventually(t, func() bool { return count("/apis/dashboard.grafana.app/v1") > 0 }, 10*time.Second, 10*time.Millisecond,
 		"the normal container does what the init container skipped")
@@ -198,28 +198,39 @@ func TestHandover(t *testing.T) {
 	require.Eventually(t, func() bool { return count(reload) == 1 }, 10*time.Second, 10*time.Millisecond)
 	assertFile(t, "2", folder, "x.json")
 
-	// The address is in use.
-	require.ErrorContains(t, run(t.Context(), []string{"--config.file=" + configFile, "--web.listen-address=" + address},
-		io.Discard), "start health endpoint")
 	require.NoError(t, stop())
 
 	// What changes in between is reloaded.
 	c.set("files", "3")
 
-	stop, _ = start(t, configFile)
+	stop = start(t, configFile)
 
 	require.Eventually(t, func() bool { return count(reload) == 2 }, 10*time.Second, 10*time.Millisecond)
 	require.NoError(t, stop())
 }
 
+func TestAddressInUse(t *testing.T) {
+	_, _, configFile := setup(t, "http://localhost:3000")
+
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	defer func() { _ = listener.Close() }()
+
+	require.ErrorContains(t, run(t.Context(),
+		[]string{"--config.file=" + configFile, "--web.listen-address=" + listener.Addr().String()}, io.Discard),
+		"start health endpoint")
+}
+
 // start runs the sidecar until it is ready. The returned function stops it.
-func start(t *testing.T, configFile string) (stop func() error, address string) {
+// Only one can run at a time, because client-go has a global logger.
+func start(t *testing.T, configFile string) (stop func() error) {
 	t.Helper()
 
 	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 
-	address = listener.Addr().String()
+	address := listener.Addr().String()
 	require.NoError(t, listener.Close())
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -251,5 +262,5 @@ func start(t *testing.T, configFile string) (stop func() error, address string) 
 		cancel()
 
 		return <-done
-	}, address
+	}
 }
