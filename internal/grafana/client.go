@@ -2,6 +2,7 @@
 package grafana
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -167,21 +168,44 @@ func (t *authTransport) send(req *http.Request, unauthorized error) (*http.Respo
 // Reload makes Grafana read provisioning files again. Grafana answers after it
 // has applied them.
 func (c *Client) Reload(ctx context.Context, path string) error {
-	return do(ctx, c.http, http.MethodPost, c.baseURL, path, nil)
+	return do(ctx, c.http, http.MethodPost, c.baseURL, path, nil, nil)
 }
 
 // Health returns an error if Grafana or its database is down.
 func (c *Client) Health(ctx context.Context) error {
-	return do(ctx, c.anonymous, http.MethodGet, c.baseURL, "/api/health", nil)
+	return do(ctx, c.anonymous, http.MethodGet, c.baseURL, "/api/health", nil, nil)
 }
 
-func do(ctx context.Context, client *http.Client, method, baseURL, path string, into any) error {
-	req, err := http.NewRequestWithContext(ctx, method, baseURL+path, http.NoBody)
+// newRequest creates a request that sends body as JSON unless it is nil.
+func newRequest(ctx context.Context, method, address string, body any) (*http.Request, error) {
+	var content []byte
+
+	if body != nil {
+		var err error
+		if content, err = json.Marshal(body); err != nil {
+			return nil, fmt.Errorf("encode request: %w", err)
+		}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, address, bytes.NewReader(content))
 	if err != nil {
-		return fmt.Errorf("create request: %w", err)
+		return nil, fmt.Errorf("create request: %w", err)
 	}
 
 	req.Header.Set("Accept", "application/json")
+
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	return req, nil
+}
+
+func do(ctx context.Context, client *http.Client, method, baseURL, path string, body, into any) error {
+	req, err := newRequest(ctx, method, baseURL+path, body)
+	if err != nil {
+		return err
+	}
 
 	res, err := client.Do(req)
 	if err != nil {
@@ -191,11 +215,7 @@ func do(ctx context.Context, client *http.Client, method, baseURL, path string, 
 	defer func() { _ = res.Body.Close() }()
 
 	if res.StatusCode < 200 || res.StatusCode > 299 {
-		body, _ := io.ReadAll(io.LimitReader(res.Body, maxErrorBody)) //nolint:errcheck // Only for the message.
-
-		return fmt.Errorf("%s %s: %w", method, path, &StatusError{
-			Code: res.StatusCode, Status: res.Status, Body: oneLine(body),
-		})
+		return statusError(method, path, res)
 	}
 
 	if into == nil {
@@ -210,13 +230,21 @@ func do(ctx context.Context, client *http.Client, method, baseURL, path string, 
 	return nil
 }
 
+func statusError(method, path string, res *http.Response) error {
+	body, _ := io.ReadAll(io.LimitReader(res.Body, maxErrorBody)) //nolint:errcheck // Only for the message.
+
+	return fmt.Errorf("%s %s: %w", method, path, &StatusError{
+		Code: res.StatusCode, Status: res.Status, Body: oneLine(body),
+	})
+}
+
 // MinRefreshInterval returns the setting min_refresh_interval, such as "5s".
 func (c *Client) MinRefreshInterval(ctx context.Context) (string, error) {
 	var settings struct {
 		MinRefreshInterval string `json:"minRefreshInterval"`
 	}
 
-	err := do(ctx, c.http, http.MethodGet, c.baseURL, "/api/frontend/settings", &settings)
+	err := do(ctx, c.http, http.MethodGet, c.baseURL, "/api/frontend/settings", nil, &settings)
 
 	return settings.MinRefreshInterval, err
 }
@@ -226,7 +254,7 @@ func (c *Client) MinRefreshInterval(ctx context.Context) (string, error) {
 func (c *Client) PreferredVersion(ctx context.Context, group string) (string, error) {
 	var g metav1.APIGroup
 
-	err := do(ctx, c.http, http.MethodGet, c.baseURL, "/apis/"+group, &g)
+	err := do(ctx, c.http, http.MethodGet, c.baseURL, "/apis/"+group, nil, &g)
 	if isNotFound(err) {
 		return "", nil
 	}
@@ -238,7 +266,7 @@ func (c *Client) PreferredVersion(ctx context.Context, group string) (string, er
 func (c *Client) ResourceName(ctx context.Context, group, version, kind string) (string, error) {
 	var list metav1.APIResourceList
 
-	err := do(ctx, c.http, http.MethodGet, c.baseURL, "/apis/"+group+"/"+version, &list)
+	err := do(ctx, c.http, http.MethodGet, c.baseURL, "/apis/"+group+"/"+version, nil, &list)
 	if isNotFound(err) {
 		return "", nil
 	}

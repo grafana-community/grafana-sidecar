@@ -5,6 +5,7 @@ downloads:
   # The certificate of k3s.
   insecureSkipVerify: true
 provisioners:
+  - type: admin-password
   - type: datasources
   - type: alerting
   - type: alerting

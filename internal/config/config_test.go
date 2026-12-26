@@ -90,6 +90,7 @@ func TestParseErrors(t *testing.T) {
 		"reload path":        {`{provisioners: [{type: datasources, reload: {path: "http://x"}}]}`, "must start with /"},
 		"half a resource":    {`{provisioners: [{type: manifests, resources: [{kind: Folder}]}]}`, "need a group and a kind"},
 		"other resources":    {`{provisioners: [{type: dashboards, resources: [{group: a, kind: b}]}]}`, "resources are not supported"},
+		"admin settings":     {`{provisioners: [{type: admin-password, names: [grafana]}]}`, "no settings except name"},
 		"url":                {`{grafana: {url: "localhost:3000"}, provisioners: [{type: dashboards}]}`, "grafana.url"},
 		"url credentials":    {`{grafana: {url: "http://a:b@c"}, provisioners: [{type: dashboards}]}`, "credentials"},
 	} {
@@ -136,6 +137,12 @@ func TestParseErrors(t *testing.T) {
 	assert.False(t, cfg.Provisioners[1].WritesFiles())
 	assert.Equal(t, "default", cfg.Provisioners[1].Organization.Namespace())
 	assert.Equal(t, alertingResources, cfg.Provisioners[1].Resources)
+
+	cfg, err = Parse([]byte(`{provisioners: [{type: datasources}, {type: admin-password}]}`), "default")
+	require.NoError(t, err)
+	assert.Equal(t, TypeAdminPassword, cfg.Provisioners[0].Type)
+	assert.Equal(t, ResourceNone, cfg.Provisioners[0].Resource)
+	assert.False(t, cfg.Provisioners[0].WritesFiles())
 
 	_, err = Parse([]byte(`{provisioners: [{type: dashboards}]}`), "")
 	require.ErrorContains(t, err, "namespace of the pod is unknown")
