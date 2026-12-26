@@ -1,0 +1,456 @@
+// Package sidecar decides when resources are synced to Grafana.
+package sidecar
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/grafana-community/grafana-sidecar/internal/grafana"
+	"github.com/grafana-community/grafana-sidecar/internal/kube"
+	"github.com/grafana-community/grafana-sidecar/internal/provision"
+)
+
+const (
+	minBackoff = time.Second
+	maxBackoff = time.Minute
+	// authBackoff applies to the whole Grafana instance. Grafana locks a user
+	// for five minutes after five failed logins within that time.
+	authBackoff = 5 * time.Minute
+	// unavailableBackoff is short, because Grafana usually is just starting.
+	unavailableBackoff = 10 * time.Second
+	// initialWait is how long the first sync waits for all provisioners, so
+	// that they are handled in order.
+	initialWait  = 10 * time.Second
+	syncedPeriod = 50 * time.Millisecond
+)
+
+// Provisioner brings a complete set of resources to Grafana.
+type Provisioner interface {
+	// Stage does everything that does not need Grafana.
+	Stage(ctx context.Context, objects []kube.Object) error
+	// Publish makes Grafana use what was staged. It does nothing if Grafana is
+	// up to date and returns whether it changed something.
+	Publish(ctx context.Context) (bool, error)
+}
+
+// Sources provides the resources of a provisioner.
+type Sources interface {
+	Run(ctx context.Context)
+	HasSynced() bool
+	Objects() []kube.Object
+}
+
+// Engine runs all provisioners in a single loop. Changes only mark a
+// provisioner as dirty. Once they calm down, the loop stages the complete
+// current state of all dirty provisioners and then publishes it. A burst of
+// changes therefore leads to one reload, and a change that is missed or fails
+// is made up for by the next sync.
+type Engine struct {
+	debounce time.Duration
+	maxDelay time.Duration
+	logger   *slog.Logger
+	metrics  *metrics
+
+	units []*unit
+	wake  chan struct{}
+
+	// blockedUntil is set if no request to Grafana can succeed, no matter for
+	// which provisioner.
+	blockedUntil time.Time
+	blockBackoff time.Duration
+}
+
+type unit struct {
+	name        string
+	provisioner Provisioner
+	sources     Sources
+	logger      *slog.Logger
+
+	// Only used by the loop.
+	retryAt time.Time
+	backoff time.Duration
+	restage bool
+
+	mu         sync.Mutex
+	synced     bool
+	staged     bool
+	firstDirty time.Time
+	lastDirty  time.Time
+}
+
+// NewEngine creates an Engine without provisioners.
+func NewEngine(debounce, maxDelay time.Duration, reg prometheus.Registerer, logger *slog.Logger) *Engine {
+	return &Engine{
+		debounce: debounce,
+		maxDelay: max(debounce, maxDelay),
+		logger:   logger,
+		metrics:  newMetrics(reg),
+		wake:     make(chan struct{}, 1),
+	}
+}
+
+// Add registers a provisioner. newSources receives the callbacks for changes
+// and errors. Provisioners are handled in the order they were added.
+func (e *Engine) Add(
+	name string, p Provisioner, logger *slog.Logger, newSources func(onChange, onError func()) (Sources, error),
+) error {
+	u := &unit{name: name, provisioner: p, logger: logger}
+
+	sources, err := newSources(
+		func() {
+			u.markDirty(time.Now())
+			e.notify()
+		},
+		func() { e.metrics.kubeErrors.WithLabelValues(name).Inc() },
+	)
+	if err != nil {
+		return err
+	}
+
+	u.sources = sources
+	e.units = append(e.units, u)
+	e.metrics.init(name)
+
+	return nil
+}
+
+func (e *Engine) notify() {
+	select {
+	case e.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Ready reports whether all provisioners have staged their resources once.
+// It doesn't wait for Grafana, which may in turn wait for the sidecar.
+func (e *Engine) Ready() bool {
+	for _, u := range e.units {
+		u.mu.Lock()
+		staged := u.staged
+		u.mu.Unlock()
+
+		if !staged {
+			return false
+		}
+	}
+
+	return true
+}
+
+// Run syncs until ctx is done.
+func (e *Engine) Run(ctx context.Context) {
+	stop := e.start(ctx)
+	defer stop()
+
+	e.waitForSync(ctx, initialWait)
+
+	for ctx.Err() == nil {
+		next := e.round(ctx, time.Now())
+
+		var timer <-chan time.Time
+		if !next.IsZero() {
+			timer = time.After(time.Until(next))
+		}
+
+		select {
+		case <-ctx.Done():
+		case <-e.wake:
+		case <-timer:
+		}
+	}
+}
+
+// RunOnce syncs all provisioners once. It is meant for init containers.
+func (e *Engine) RunOnce(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+
+	stop := e.start(ctx)
+	defer func() {
+		cancel()
+		stop()
+	}()
+
+	e.waitForSync(ctx, 0)
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	e.round(ctx, time.Now())
+
+	if !e.Ready() {
+		return errors.New("not all provisioners could be synced, see the log for details")
+	}
+
+	return ctx.Err()
+}
+
+// start reads from Kubernetes in the background. The returned function waits
+// until that has ended, which requires that ctx is done.
+func (e *Engine) start(ctx context.Context) func() {
+	var wg sync.WaitGroup
+
+	for _, u := range e.units {
+		wg.Go(func() { u.sources.Run(ctx) })
+		wg.Go(func() {
+			ticker := time.NewTicker(syncedPeriod)
+			defer ticker.Stop()
+
+			for !u.sources.HasSynced() {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+
+			u.mu.Lock()
+			u.synced = true
+			u.mu.Unlock()
+			e.notify()
+		})
+	}
+
+	return wg.Wait
+}
+
+// waitForSync waits until everything was read from Kubernetes once, at most
+// for the given time if it is not 0.
+func (e *Engine) waitForSync(ctx context.Context, timeout time.Duration) {
+	var timer <-chan time.Time
+	if timeout > 0 {
+		timer = time.After(timeout)
+	}
+
+	for !e.allSynced() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer:
+			return
+		case <-e.wake:
+		}
+	}
+}
+
+func (e *Engine) allSynced() bool {
+	for _, u := range e.units {
+		u.mu.Lock()
+		synced := u.synced
+		u.mu.Unlock()
+
+		if !synced {
+			return false
+		}
+	}
+
+	return true
+}
+
+// round handles all provisioners that are due and returns when to run again.
+func (e *Engine) round(ctx context.Context, now time.Time) time.Time {
+	var due []*unit
+
+	for _, u := range e.units {
+		if at, ok := u.dueAt(e.debounce, e.maxDelay); ok && !at.After(now) {
+			due = append(due, u)
+		}
+	}
+
+	stageErrs := make([]error, len(due))
+	for i, u := range due {
+		// If only Grafana failed, the last stage is still good.
+		if u.needsStage() {
+			stageErrs[i] = e.stage(ctx, u)
+		}
+	}
+
+	for i, u := range due {
+		if ctx.Err() != nil {
+			return time.Time{}
+		}
+
+		e.finish(u, stageErrs[i], e.publish(ctx, u))
+	}
+
+	if !time.Now().Before(e.blockedUntil) {
+		e.blockBackoff = 0
+	}
+
+	return e.next()
+}
+
+func (e *Engine) stage(ctx context.Context, u *unit) error {
+	// Changes from here on are not necessarily part of the objects.
+	u.clearDirty()
+
+	objects := u.sources.Objects()
+	e.metrics.resources.WithLabelValues(u.name).Set(float64(len(objects)))
+
+	err := u.provisioner.Stage(ctx, objects)
+	count(e.metrics.stages, u.name, err)
+
+	if err != nil && ctx.Err() == nil {
+		u.logger.Error("Sync failed", "error", err)
+	}
+
+	var partial *provision.PartialError
+	if err == nil || errors.As(err, &partial) {
+		u.mu.Lock()
+		first := !u.staged
+		u.staged = true
+		u.mu.Unlock()
+
+		if first {
+			u.logger.Info("Initial sync done", "resources", len(objects))
+		}
+	}
+
+	return err
+}
+
+func (e *Engine) publish(ctx context.Context, u *unit) error {
+	if time.Now().Before(e.blockedUntil) {
+		return errBlocked
+	}
+
+	changed, err := u.provisioner.Publish(ctx)
+	if changed || err != nil {
+		count(e.metrics.publishes, u.name, err)
+	}
+
+	switch {
+	case errors.Is(err, grafana.ErrUnauthorized):
+		e.blockedUntil = time.Now().Add(authBackoff)
+
+		u.logger.Error("Grafana rejected the credentials, not trying again for a while to avoid a lockout",
+			"error", err, "retryIn", authBackoff.String())
+
+		return errBlocked
+	case errors.Is(err, grafana.ErrTokenRejected):
+		e.block(maxBackoff)
+		u.logger.Error("Grafana rejected the token, trying again", "error", err, "retryIn", e.blockBackoff.String())
+
+		return errBlocked
+	case errors.Is(err, grafana.ErrUnavailable) && ctx.Err() == nil:
+		e.block(unavailableBackoff)
+		u.logger.Warn("Grafana is not reachable, waiting for it", "error", err, "retryIn", e.blockBackoff.String())
+
+		return errBlocked
+	default:
+		return err
+	}
+}
+
+// block stops all requests to Grafana for a time that doubles up to limit.
+func (e *Engine) block(limit time.Duration) {
+	e.blockBackoff = min(max(e.blockBackoff*2, minBackoff), limit)
+	e.blockedUntil = time.Now().Add(e.blockBackoff)
+}
+
+// errBlocked means that Grafana can't be used at the moment. The reason has
+// been logged.
+var errBlocked = errors.New("grafana can't be used")
+
+func (e *Engine) finish(u *unit, stageErr, publishErr error) {
+	now := time.Now()
+
+	u.restage = stageErr != nil
+
+	if stageErr == nil && publishErr == nil {
+		u.retryAt, u.backoff = time.Time{}, 0
+
+		e.metrics.lastSuccess.WithLabelValues(u.name).Set(float64(now.Unix()))
+
+		return
+	}
+
+	if errors.Is(publishErr, errBlocked) {
+		u.retryAt = e.blockedUntil
+		return
+	}
+
+	u.backoff = min(max(u.backoff*2, minBackoff), maxBackoff)
+	u.retryAt = now.Add(u.backoff)
+
+	if publishErr != nil {
+		u.logger.Warn("Updating Grafana failed, trying again", "error", publishErr, "retryIn", u.backoff.String())
+	}
+}
+
+// next returns when the next provisioner is due, or zero if none is.
+func (e *Engine) next() time.Time {
+	var next time.Time
+
+	for _, u := range e.units {
+		if at, ok := u.dueAt(e.debounce, e.maxDelay); ok && (next.IsZero() || at.Before(next)) {
+			next = at
+		}
+	}
+
+	return next
+}
+
+func (u *unit) markDirty(now time.Time) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	u.lastDirty = now
+	if u.firstDirty.IsZero() {
+		u.firstDirty = now
+	}
+}
+
+func (u *unit) clearDirty() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	u.firstDirty, u.lastDirty = time.Time{}, time.Time{}
+}
+
+func (u *unit) needsStage() bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	return !u.staged || u.restage || !u.firstDirty.IsZero()
+}
+
+func (u *unit) dueAt(debounce, maxDelay time.Duration) (time.Time, bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	if !u.synced {
+		return time.Time{}, false
+	}
+
+	var due time.Time
+
+	add := func(at time.Time) {
+		if !at.IsZero() && (due.IsZero() || at.Before(due)) {
+			due = at
+		}
+	}
+
+	add(u.retryAt)
+
+	// The first sync is always due: nothing else is known to arrive.
+	if !u.staged && u.retryAt.IsZero() {
+		return time.Unix(0, 0), true
+	}
+
+	if !u.firstDirty.IsZero() {
+		at := u.lastDirty.Add(debounce)
+		if limit := u.firstDirty.Add(maxDelay); limit.Before(at) {
+			at = limit
+		}
+
+		add(at)
+	}
+
+	return due, !due.IsZero()
+}
