@@ -1,0 +1,8 @@
+/bin/
+/dist/
+/grafana-sidecar
+*.test
+*.out
+.idea/
+.vscode/
+/3rdpartylicenses/

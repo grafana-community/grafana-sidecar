@@ -1,0 +1,88 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+
+version: 2
+
+before:
+  hooks:
+    - rm -rf 3rdpartylicenses
+    - make 3rdpartylicenses
+
+builds:
+  - id: grafana-sidecar
+    main: ./cmd/grafana-sidecar
+    binary: grafana-sidecar
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    mod_timestamp: '{{ .CommitTimestamp }}'
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+
+archives:
+  - id: grafana-sidecar
+    formats: ['tar.xz']
+    files:
+      - LICENSE
+      - README.md
+      - 3rdpartylicenses/**/*
+
+snapshot:
+  version_template: dev
+
+dockers_v2:
+  - images:
+      - ghcr.io/grafana-community/grafana-sidecar
+    tags:
+      - '{{ .Version }}'
+      - '{{ if and (not .Prerelease) (not .IsSnapshot) }}latest{{ end }}'
+    labels: &metadata
+      org.opencontainers.image.created: '{{ .Date }}'
+      org.opencontainers.image.description: 'Provisions Grafana from ConfigMaps and Secrets.'
+      org.opencontainers.image.documentation: 'https://github.com/grafana-community/grafana-sidecar'
+      org.opencontainers.image.licenses: 'MIT'
+      org.opencontainers.image.revision: '{{ .FullCommit }}'
+      org.opencontainers.image.source: 'https://github.com/grafana-community/grafana-sidecar'
+      org.opencontainers.image.title: '{{ .ProjectName }}'
+      org.opencontainers.image.vendor: 'grafana-community'
+      org.opencontainers.image.version: '{{ .Version }}'
+    annotations: *metadata
+    platforms:
+      - linux/amd64
+      - linux/arm64
+
+docker_signs:
+  - artifacts: '' # Those of dockers_v2.
+    output: true
+    cmd: cosign
+    args:
+      - sign
+      - '--oidc-issuer=https://token.actions.githubusercontent.com'
+      - '--yes'
+      - '--use-signing-config=false'
+      - '${artifact}@${digest}'
+
+checksum:
+  name_template: checksums.txt
+
+metadata:
+  mod_timestamp: '{{ .CommitTimestamp }}'
+
+gomod:
+  proxy: true
+
+release:
+  draft: true
+  replace_existing_draft: true
+  prerelease: auto
+
+changelog:
+  use: github-native
+
+sboms:
+  - artifacts: archive
