@@ -7,6 +7,12 @@ downloads:
 provisioners:
   - type: datasources
   - type: alerting
+  - type: alerting
+    name: alerting-api
+    target: api
+    labelSelector: grafana_alert_api
+    # Often enough to notice an endless loop of updates.
+    resyncInterval: 1s
   - type: dashboards
     dashboards:
       - path: default/download.json
@@ -17,6 +23,10 @@ provisioners:
     name: dashboard-files
     target: files
     labelSelector: grafana_dashboard_file
+  - type: dashboards
+    name: dashboards-org
+    organization: {id: 2}
+    labelSelector: grafana_dashboard_org
   - type: manifests
     resources:
       - group: folder.grafana.app
