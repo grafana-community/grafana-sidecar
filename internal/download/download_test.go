@@ -2,12 +2,16 @@ package download
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	neturl "net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -163,3 +167,93 @@ func TestCredentials(t *testing.T) {
 	assert.Empty(t, got.Get("Authorization"))
 	assert.Equal(t, "t", got.Get("X-Token"))
 }
+
+func TestRedirectDoesNotLeakCredentials(t *testing.T) {
+	t.Setenv("DOWNLOAD_TOKEN", "secret")
+
+	const target = "/target"
+
+	var got atomic.Pointer[http.Request]
+
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == target {
+			got.Store(r)
+			return
+		}
+
+		http.Redirect(w, r, r.URL.Query().Get("to"), http.StatusFound)
+	}
+	first, second := serve(t, handler), serve(t, handler)
+	withUser := strings.Replace(first, "http://", "http://me:secret@", 1)
+	back := second + "/hop?to=" + neturl.QueryEscape(first+target)
+
+	headers := map[string]string{
+		"Accept": "text/plain", "Authorization": "Bearer secret", "Private-Token": "$__env{DOWNLOAD_TOKEN}",
+		"Cookie": "a=secret", "Referer": "https://secret",
+	}
+
+	for name, tt := range map[string]struct {
+		start, to string
+		headers   map[string]string
+	}{
+		"headers":               {first, second + target, headers},
+		"configured basic auth": {first, second + target, nil},
+		"user in the URL":       {withUser, second + target, nil},
+		"back to the first":     {first, back, headers},
+		"other hops":            {first, second + "/hop?to=" + target, headers},
+	} {
+		c := newClient(0)
+		c.cfg.UsernameFile, c.cfg.PasswordFile = writeFile(t, "secret"), writeFile(t, "secret")
+
+		request := Request{URL: tt.start + "/file?private_token=secret&to=" + neturl.QueryEscape(tt.to), Headers: tt.headers}
+		require.NoError(t, fetch(t, c, request).Err, name)
+
+		r := got.Swap(nil)
+		require.NotNil(t, r, name)
+		assert.NotContains(t, fmt.Sprint(r.URL, r.Header), "secret", name)
+		assert.Empty(t, r.Header.Get("Authorization"), name)
+
+		if tt.headers != nil {
+			assert.Equal(t, "text/plain", r.Header.Get("Accept"), name)
+		}
+	}
+
+	// On the same host, only the URL is left out.
+	delete(headers, "Referer")
+	require.NoError(t, fetch(t, newClient(0), Request{URL: first + "/file?private_token=secret&to=" + target, Headers: headers}).Err)
+	assert.Equal(t, "Bearer secret", got.Load().Header.Get("Authorization"))
+	assert.Equal(t, "secret", got.Load().Header.Get("Private-Token"))
+	assert.Empty(t, got.Load().Header.Get("Referer"))
+}
+
+func writeFile(t *testing.T, content string) string {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+
+	return path
+}
+
+func TestLongTimeout(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		c := New(config.Downloads{
+			Timeout: metav1.Duration{Duration: 2 * budget}, RefreshInterval: &metav1.Duration{},
+		})
+		c.http.Transport = roundTripper(func(r *http.Request) (*http.Response, error) {
+			select {
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			case <-time.After(budget + time.Second):
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+			}
+		})
+
+		require.NoError(t, fetch(t, c, Request{URL: "http://slow"}).Err)
+	})
+}
+
+type roundTripper func(*http.Request) (*http.Response, error)
+
+func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

@@ -61,7 +61,7 @@ func newAlertingClient(t *testing.T, existing ...runtime.Object) *fake.FakeDynam
 
 				annotations := obj.GetAnnotations()
 				delete(annotations, specChecksum)
-				delete(annotations, secureChecksum)
+				delete(annotations, secureVersion)
 				obj.SetAnnotations(annotations)
 				obj.SetLabels(nil)
 				obj.SetResourceVersion(strconv.Itoa(version))

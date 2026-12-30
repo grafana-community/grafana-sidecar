@@ -66,6 +66,9 @@ type Dashboards struct {
 	// failed has the sources that don't provide a valid dashboard.
 	failed  map[string]bool
 	refresh bool
+	// pending has the sources whose dashboard is not in Grafana, because the last
+	// Publish could not apply it.
+	pending map[string]bool
 }
 
 // dashboardSource is a file with a dashboard, or a download of one. It doesn't
@@ -120,6 +123,7 @@ func NewDashboards(
 	// Grafana migrates old dashboards, but its validation expects the result of
 	// that. It rejects panels with a data source given by name, for example.
 	d.manifests.fieldValidation = metav1.FieldValidationIgnore
+	d.manifests.versions = map[string]version{}
 
 	for i := range cfg.Dashboards {
 		c := &cfg.Dashboards[i]
@@ -381,6 +385,13 @@ func (d *Dashboards) Publish(ctx context.Context) (bool, error) {
 				continue
 			}
 
+			// The source has another UID now. Grafana keeps this dashboard until it
+			// has accepted the new one.
+			if d.pending[source] {
+				d.logger.Warn("Keeping dashboard, because its replacement could not be applied", "uid", name, "source", source)
+				continue
+			}
+
 			err := client.Delete(ctx, name, metav1.DeleteOptions{})
 			if isFatal(err) {
 				return changed, err
@@ -410,6 +421,11 @@ func (d *Dashboards) applyAll(ctx context.Context, existing map[string]*metav1.P
 	)
 
 	plurals := map[schema.GroupVersionKind]string{}
+
+	d.pending = make(map[string]bool, len(d.wanted))
+	for _, w := range d.wanted {
+		d.pending[w.origin] = true
+	}
 
 	for _, name := range d.names() {
 		w := d.wanted[name]
@@ -441,7 +457,8 @@ func (d *Dashboards) applyAll(ctx context.Context, existing map[string]*metav1.P
 			return changed, err
 		}
 
-		if e := existing[name]; e != nil && upToDate(e, d.manifests.marks(sum, noSecure)) {
+		if e := existing[name]; e != nil && upToDate(e, d.manifests.marks(sum, "")) && !d.manifests.edited(e, uid) {
+			delete(d.pending, w.origin)
 			continue
 		}
 
@@ -485,7 +502,11 @@ func (d *Dashboards) applyAll(ctx context.Context, existing map[string]*metav1.P
 		if err != nil {
 			errs = append(errs, fmt.Errorf("dashboard %s: %w", name, err))
 			d.events.Failed(w.object, w.key, kube.ReasonApplyFailed, err)
+
+			continue
 		}
+
+		delete(d.pending, w.origin)
 	}
 
 	return changed, joinErrors(errs)

@@ -35,8 +35,10 @@ const (
 	managedByValue   = "grafana-sidecar"
 	provisionerLabel = "grafana-sidecar/provisioner"
 
-	specChecksum   = "grafana-sidecar/spec-checksum"
-	secureChecksum = "grafana-sidecar/secure-checksum"
+	specChecksum = "grafana-sidecar/spec-checksum"
+	// secureVersion is the version of the ConfigMap or Secret that the secure
+	// values come from. A checksum would let readers of the object guess them.
+	secureVersion = "grafana-sidecar/secure-version"
 	// secureFields has the names of the secure values that the manifest sets.
 	// Grafana adds some of its own, such as the secret of a webhook.
 	secureFields = "grafana-sidecar/secure-fields"
@@ -83,6 +85,9 @@ type Manifests struct {
 	complete bool
 
 	applied map[string]applied
+	// versions has the last known versions of objects by name. If it is not nil,
+	// changes by others are reverted.
+	versions map[string]version
 
 	// fieldValidation is sent with every change.
 	fieldValidation string
@@ -92,6 +97,10 @@ type origin struct {
 	object *kube.Object
 	key    string
 }
+
+// version changes with every change of the object. The content can be newer than
+// the version, but then there is another change to come.
+func (o origin) version() string { return string(o.object.UID) + "/" + o.object.ResourceVersion }
 
 type manifestSource struct {
 	object  kube.Object
@@ -376,15 +385,25 @@ func (m *Manifests) apply(
 		return false, nil
 	}
 
+	revert := m.versions != nil && upToDate(existing, desired)
+	if revert {
+		logger.Warn("Reverting a change that was not made by the sidecar")
+	}
+
 	if !m.owns(gvk.GroupKind(), existing) && ownershipOf(gvk.GroupKind()) != ownedByName {
 		logger.Warn("Taking over an object that was not created by this provisioner")
 	}
 
-	if _, err := client.Update(ctx, desired, metav1.UpdateOptions{FieldValidation: m.fieldValidation}); err != nil {
+	result, err := client.Update(ctx, desired, metav1.UpdateOptions{FieldValidation: m.fieldValidation})
+	if err != nil {
 		return false, err
 	}
 
-	m.remember(ctx, client, desired)
+	m.remember(ctx, client, desired, result)
+
+	if revert {
+		m.rememberContent(ctx, client, desired.GetName())
+	}
 
 	logger.Info("Updated object")
 
@@ -400,11 +419,12 @@ func (m *Manifests) create(
 		return err
 	}
 
-	if _, err := client.Create(ctx, desired, metav1.CreateOptions{FieldValidation: m.fieldValidation}); err != nil {
+	result, err := client.Create(ctx, desired, metav1.CreateOptions{FieldValidation: m.fieldValidation})
+	if err != nil {
 		return err
 	}
 
-	m.remember(ctx, client, desired)
+	m.remember(ctx, client, desired, result)
 	logger.Info("Created object")
 
 	kind := manifest.GroupVersionKind().GroupKind()
@@ -422,7 +442,7 @@ func upToDate(existing, desired metav1.Object) bool {
 	have, want := existing.GetAnnotations(), desired.GetAnnotations()
 
 	return existing.GetLabels()[provisionerLabel] == desired.GetLabels()[provisionerLabel] &&
-		have[specChecksum] == want[specChecksum] && have[secureChecksum] == want[secureChecksum]
+		have[specChecksum] == want[specChecksum] && have[secureVersion] == want[secureVersion]
 }
 
 // desired returns the object to send. existing is nil if it has to be created.
@@ -431,11 +451,11 @@ func (m *Manifests) desired(manifest, existing *unstructured.Unstructured, sum s
 	delete(desired.Object, "status")
 	desired.SetNamespace(m.namespace)
 
-	secure := manifest.Object["secure"]
+	secure, _ := manifest.Object["secure"].(map[string]any) //nolint:errcheck // None then.
+	version := ""
 
-	secureSum, err := checksum(secure)
-	if err != nil {
-		return nil, err
+	if len(secure) > 0 {
+		version = m.origins[manifest].version()
 	}
 
 	if sum == "" {
@@ -443,6 +463,7 @@ func (m *Manifests) desired(manifest, existing *unstructured.Unstructured, sum s
 		delete(rest, "secure")
 		delete(rest, "status")
 
+		var err error
 		if sum, err = checksum(rest); err != nil {
 			return nil, err
 		}
@@ -460,7 +481,7 @@ func (m *Manifests) desired(manifest, existing *unstructured.Unstructured, sum s
 
 		// Grafana stores new secrets whenever it receives them and keeps the
 		// old ones if there are none, so they are only sent after a change.
-		if existing.GetAnnotations()[secureChecksum] == secureSum {
+		if existing.GetAnnotations()[secureVersion] == version {
 			delete(desired.Object, "secure")
 		} else {
 			removeSecure(desired, existing)
@@ -470,12 +491,12 @@ func (m *Manifests) desired(manifest, existing *unstructured.Unstructured, sum s
 	maps.Copy(lbls, manifest.GetLabels())
 	maps.Copy(annotations, manifest.GetAnnotations())
 
-	marks := m.marks(sum, secureSum)
+	marks := m.marks(sum, version)
 	maps.Copy(lbls, marks.GetLabels())
 	maps.Copy(annotations, marks.GetAnnotations())
 
-	if fields, ok := secure.(map[string]any); ok && len(fields) > 0 {
-		annotations[secureFields] = strings.Join(slices.Sorted(maps.Keys(fields)), ",")
+	if len(secure) > 0 {
+		annotations[secureFields] = strings.Join(slices.Sorted(maps.Keys(secure)), ",")
 	}
 
 	m.mark(manifest.GroupVersionKind().GroupKind(), annotations)
@@ -506,15 +527,19 @@ func removeSecure(desired, existing *unstructured.Unstructured) {
 	}
 }
 
-// noSecure is the checksum of a manifest without secure values.
-var noSecure, _ = checksum(nil) //nolint:errcheck // Always possible.
-
-// marks returns the labels and annotations that upToDate compares.
-func (m *Manifests) marks(specSum, secureSum string) *metav1.PartialObjectMetadata {
-	return &metav1.PartialObjectMetadata{
+// marks returns the labels and annotations that upToDate compares. version is
+// empty for a manifest without secure values.
+func (m *Manifests) marks(specSum, version string) *metav1.PartialObjectMetadata {
+	marks := &metav1.PartialObjectMetadata{
 		Labels:      map[string]string{managedByLabel: managedByValue, provisionerLabel: m.cfg.Name},
-		Annotations: map[string]string{specChecksum: specSum, secureChecksum: secureSum},
+		Annotations: map[string]string{specChecksum: specSum},
 	}
+
+	if version != "" {
+		marks.Annotations[secureVersion] = version
+	}
+
+	return marks
 }
 
 func copyGrafanaKeys(dst, src map[string]string) {

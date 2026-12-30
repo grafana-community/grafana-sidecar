@@ -168,3 +168,10 @@ func TestFilesDashboardOutsideOfFolders(t *testing.T) {
 	_, err := NewFiles(&p, config.Downloads{}, nil, nil, nil)
 	require.ErrorContains(t, err, "outside")
 }
+
+func TestDashboardRequestHeaders(t *testing.T) {
+	t.Parallel()
+
+	req := dashboardRequest(&config.Dashboard{URL: "http://x", Headers: []config.Header{{Name: "accept", Value: "text/plain"}}})
+	assert.Equal(t, map[string]string{"Accept": "text/plain"}, req.Headers)
+}
