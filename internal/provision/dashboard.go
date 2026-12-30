@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"regexp"
 	"strings"
 
@@ -33,7 +34,8 @@ func dashboardRequest(d *config.Dashboard) download.Request {
 	}
 
 	for _, h := range d.Headers {
-		req.Headers[h.Name] = h.Value
+		// The spelling must not matter, or the default could win.
+		req.Headers[http.CanonicalHeaderKey(h.Name)] = h.Value
 	}
 
 	return req

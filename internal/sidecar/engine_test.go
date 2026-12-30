@@ -284,6 +284,25 @@ func TestRejectedCredentialsDoNotLockTheUser(t *testing.T) {
 	})
 }
 
+func TestStageIsRetriedWhileCredentialsAreRejected(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture()
+		a, _ := f.add(t, "a")
+		a.stageErr, a.publishErr = errors.New("503"), grafana.ErrUnauthorized
+		wait := f.run(t)
+
+		assert.Equal(t, []string{"stage a", "publish a", "stage a"}, wait(1500*time.Millisecond))
+
+		f.set(nil, &a.stageErr)
+
+		assert.Equal(t, []string{"stage a"}, wait(2*time.Second))
+		assert.True(t, f.engine.Ready())
+		assert.Empty(t, wait(4*time.Minute))
+		assert.Equal(t, []string{"publish a"}, wait(time.Minute))
+	})
+}
+
 func TestRejectedTokenIsRetriedSoon(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

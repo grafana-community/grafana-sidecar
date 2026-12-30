@@ -49,7 +49,7 @@ func newDashboards(t *testing.T, client *fake.FakeDynamicClient, change func(*co
 		change(p)
 	}
 
-	return NewDashboards(p, cfg.Downloads, &fakeAPI{client: client}, nil, slog.New(slog.DiscardHandler))
+	return NewDashboards(p, cfg.Downloads, &fakeAPI{client: client}, &Registry{}, nil, slog.New(slog.DiscardHandler))
 }
 
 func syncDashboards(t *testing.T, d *Dashboards, objects ...kube.Object) bool {
@@ -653,4 +653,123 @@ func TestDashboardsTrailingText(t *testing.T) {
 		"a.json": `{"uid":"a","title":"A"}` + "\n}\n",
 	}))
 	assert.Equal(t, map[string]any{"title": "A"}, listNames(t, client, dashboards)["a"].Object["spec"])
+}
+
+func TestDashboardsKeepsTheOldUIDUntilTheNewOneWorks(t *testing.T) {
+	t.Parallel()
+
+	for name, tt := range map[string]struct {
+		verb, resource, folder string
+		err                    error
+	}{
+		"dashboard is rejected":   {"create", "dashboards", "", errors.New("uid too long")},
+		"folder is rejected":      {"create", "folders", "Team", errors.New("no")},
+		"folders can't be listed": {"list", "folders", "Team", errors.New("no")},
+	} {
+		client := newDashboardClient()
+		d := newDashboards(t, client, nil)
+		data := map[string]string{"a.json": `{"uid":"old","title":"A"}`}
+		a, b := object("a", data), object("b", map[string]string{"b.json": `{"uid":"b","title":"B"}`})
+		require.True(t, syncDashboards(t, d, a, b))
+
+		var fail atomic.Bool
+
+		fail.Store(true)
+		client.PrependReactor(tt.verb, tt.resource, func(clienttesting.Action) (bool, runtime.Object, error) {
+			return fail.Load(), nil, tt.err
+		})
+
+		data["a.json"] = `{"uid":"new","title":"A"}`
+		a.Annotations = map[string]string{config.DefaultFolderAnnotation: tt.folder}
+
+		require.NoError(t, d.Stage(t.Context(), []kube.Object{a}))
+
+		for range 2 {
+			_, err := d.Publish(t.Context())
+			require.Error(t, err, name)
+
+			got := listNames(t, client, dashboards)
+			assert.Contains(t, got, "old", name)
+			assert.NotContains(t, got, "b", "%s: other dashboards are still deleted", name)
+		}
+
+		fail.Store(false)
+		assert.True(t, publishDashboards(t, d), name)
+
+		got := listNames(t, client, dashboards)
+		assert.Contains(t, got, "new", name)
+		assert.NotContains(t, got, "old", name)
+	}
+}
+
+func TestDashboardsRevertsChangesByOthers(t *testing.T) {
+	t.Parallel()
+
+	client := newDashboardClient()
+	a := object("a", map[string]string{"a.json": `{"uid":"a","title":"A"}`})
+	first, second := newDashboards(t, client, nil), newDashboards(t, client, nil)
+	generation := int64(0)
+
+	// Like Grafana, which does this even if the content stays the same.
+	client.PrependReactor("*", "dashboards", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		if write, ok := action.(clienttesting.CreateAction); ok {
+			if obj, ok := write.GetObject().(*unstructured.Unstructured); ok {
+				generation++
+				obj.SetGeneration(generation)
+			}
+		}
+
+		return false, nil, nil
+	})
+
+	require.True(t, syncDashboards(t, first, a))
+	require.False(t, syncDashboards(t, second, a))
+
+	edit := func(title string) {
+		obj := listNames(t, client, dashboards)["a"]
+		require.NoError(t, unstructured.SetNestedField(obj.Object, title, "spec", "title"))
+
+		_, err := client.Resource(dashboards).Namespace("default").Update(t.Context(), obj, metav1.UpdateOptions{})
+		require.NoError(t, err)
+	}
+	title := func() any {
+		got, _, err := unstructured.NestedString(listNames(t, client, dashboards)["a"].Object, "spec", "title")
+		require.NoError(t, err)
+
+		return got
+	}
+
+	edit("Edited")
+	assert.True(t, syncDashboards(t, first, a))
+	assert.Equal(t, "A", title())
+	assert.False(t, syncDashboards(t, first, a))
+
+	// The other replica does the same, but this has to come to an end.
+	assert.True(t, syncDashboards(t, second, a))
+
+	for range 2 {
+		assert.False(t, syncDashboards(t, first, a))
+		assert.False(t, syncDashboards(t, second, a))
+	}
+
+	edit("Edited")
+	assert.True(t, syncDashboards(t, first, a))
+	assert.Equal(t, "A", title())
+
+	// Somebody moves it.
+	obj := listNames(t, client, dashboards)["a"]
+	annotations := obj.GetAnnotations()
+	annotations[folderAnnotation] = "elsewhere"
+	obj.SetAnnotations(annotations)
+
+	_, err := client.Resource(dashboards).Namespace("default").Update(t.Context(), obj, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	assert.True(t, syncDashboards(t, first, a))
+	assert.Empty(t, listNames(t, client, dashboards)["a"].GetAnnotations()[folderAnnotation])
+
+	// The other replica accepts a new version of the resource.
+	a = object("a", map[string]string{"a.json": `{"uid":"a","title":"A2"}`})
+	require.True(t, syncDashboards(t, first, a))
+	assert.False(t, syncDashboards(t, second, a))
+	assert.Equal(t, "A2", title())
 }

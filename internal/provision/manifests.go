@@ -35,8 +35,10 @@ const (
 	managedByValue   = "grafana-sidecar"
 	provisionerLabel = "grafana-sidecar/provisioner"
 
-	specChecksum   = "grafana-sidecar/spec-checksum"
-	secureChecksum = "grafana-sidecar/secure-checksum"
+	specChecksum = "grafana-sidecar/spec-checksum"
+	// secureVersion is the version of the ConfigMap or Secret that the secure
+	// values come from. A checksum would let readers of the object guess them.
+	secureVersion = "grafana-sidecar/secure-version"
 	// secureFields has the names of the secure values that the manifest sets.
 	// Grafana adds some of its own, such as the secret of a webhook.
 	secureFields = "grafana-sidecar/secure-fields"
@@ -47,6 +49,10 @@ const (
 	listLimit = 500
 
 	maxErrors = 5
+
+	// maxTimeouts ends a Publish if Grafana is up, but too slow. It is not 1, so
+	// that a single object can't keep the others from being applied.
+	maxTimeouts = 3
 )
 
 var (
@@ -62,6 +68,8 @@ type API interface {
 	Metadata() metadata.Interface
 	// MinRefreshInterval returns the lowest refresh interval of a dashboard.
 	MinRefreshInterval(ctx context.Context) (string, error)
+	// CheckTimeout returns grafana.ErrUnavailable for a timeout if Grafana is down.
+	CheckTimeout(ctx context.Context, err error) error
 }
 
 // Manifests applies Grafana API objects found in resources. Objects it created
@@ -82,7 +90,15 @@ type Manifests struct {
 	// object then, so nothing is deleted.
 	complete bool
 
+	// claims tells other provisioners what this one wants.
+	claims *claims
+	// timeouts is how many requests of a Publish took too long.
+	timeouts int
+
 	applied map[string]applied
+	// versions has the last known versions of objects by name. If it is not nil,
+	// changes by others are reverted.
+	versions map[string]version
 
 	// fieldValidation is sent with every change.
 	fieldValidation string
@@ -93,15 +109,22 @@ type origin struct {
 	key    string
 }
 
+// version changes with every change of the object. The content can be newer than
+// the version, but then there is another change to come.
+func (o origin) version() string { return string(o.object.UID) + "/" + o.object.ResourceVersion }
+
 type manifestSource struct {
 	object  kube.Object
 	content kube.Content
 }
 
 // NewManifests creates a Manifests provisioner.
-func NewManifests(cfg *config.Provisioner, api API, events *kube.Events, logger *slog.Logger) *Manifests {
+func NewManifests(
+	cfg *config.Provisioner, api API, registry *Registry, events *kube.Events, logger *slog.Logger,
+) *Manifests {
 	return &Manifests{
 		cfg: cfg, namespace: cfg.Organization.Namespace(), grafana: api, events: events, logger: logger,
+		claims:  registry.add(cfg.Name, cfg.Organization.Namespace()),
 		applied: map[string]applied{},
 	}
 }
@@ -132,7 +155,25 @@ func (m *Manifests) Stage(ctx context.Context, objects []kube.Object) error {
 		}
 	}
 
+	m.claim()
+
 	return nil
+}
+
+func (m *Manifests) claim() {
+	objects, folders := map[claim]bool{}, map[folderKey]bool{}
+
+	for kind, byName := range m.manifests {
+		for name, manifest := range byName {
+			objects[claim{kind, name}] = true
+
+			if kind == folderKind.GroupKind() {
+				folders[keyOf(manifest)] = true
+			}
+		}
+	}
+
+	m.claims.set(objects, folders)
 }
 
 func (m *Manifests) add(obj *kube.Object, key string, data []byte) {
@@ -222,6 +263,15 @@ func (m *Manifests) addManifest(manifest *unstructured.Unstructured) error {
 	return nil
 }
 
+// Grafana sets these itself. Others with the same prefix belong into a manifest,
+// such as the folder.
+var (
+	serverLabels      = []string{grafanaPrefix + "deprecatedInternalID", grafanaPrefix + "folder-terminating"}
+	serverAnnotations = []string{
+		grafanaPrefix + "createdBy", grafanaPrefix + "updatedBy", grafanaPrefix + "updatedTimestamp",
+	}
+)
+
 // removeServerFields removes what only the server sets, so that an exported
 // object can be used as a manifest.
 func removeServerFields(manifest *unstructured.Unstructured) {
@@ -230,6 +280,14 @@ func removeServerFields(manifest *unstructured.Unstructured) {
 		"managedFields", "selfLink",
 	} {
 		unstructured.RemoveNestedField(manifest.Object, "metadata", field)
+	}
+
+	for _, key := range serverLabels {
+		unstructured.RemoveNestedField(manifest.Object, "metadata", "labels", key)
+	}
+
+	for _, key := range serverAnnotations {
+		unstructured.RemoveNestedField(manifest.Object, "metadata", "annotations", key)
 	}
 }
 
@@ -240,6 +298,8 @@ func (m *Manifests) Publish(ctx context.Context) (bool, error) {
 	if m.manifests == nil {
 		return false, nil
 	}
+
+	m.timeouts = 0
 
 	changed, err := m.applyAll(ctx)
 	if err != nil || !*m.cfg.Prune {
@@ -281,6 +341,14 @@ func (m *Manifests) applyAll(ctx context.Context) (bool, error) {
 			manifest := m.manifests[kind][name]
 			source := m.origins[manifest]
 
+			if winner := m.claims.winner(kind, name); winner != "" {
+				m.logger.Warn("Ignoring manifest, because another provisioner provides the same object",
+					"kind", r.Kind, "name", name, "used", winner)
+				m.events.Failed(source.object, source.key, kube.ReasonDuplicate, errProvided(winner, r.Kind, name))
+
+				continue
+			}
+
 			if kind == repositoryKind && failedConnections[connectionOf(manifest)] {
 				m.logger.Warn("Skipping repository, because its connection could not be applied",
 					"name", name, "connection", connectionOf(manifest))
@@ -291,6 +359,7 @@ func (m *Manifests) applyAll(ctx context.Context) (bool, error) {
 			}
 
 			applied, err := m.apply(ctx, manifest, "", plurals)
+			err = m.check(ctx, err)
 			changed = changed || applied
 
 			if isFatal(err) {
@@ -322,11 +391,35 @@ func joinErrors(errs []error) error {
 	return errors.Join(errs...)
 }
 
+func errProvided(provisioner, kind, name string) error {
+	return fmt.Errorf("ignored, because provisioner %s provides the same %s %q", provisioner, kind, name)
+}
+
+var errTooSlow = errors.New("too many requests took too long")
+
+// check must be called with the error of every request, so that a Grafana that
+// doesn't answer can't use up the timeout for each object.
+func (m *Manifests) check(ctx context.Context, err error) error {
+	err = m.grafana.CheckTimeout(ctx, err)
+	if isFatal(err) || !grafana.IsTimeout(err) {
+		return err
+	}
+
+	if m.timeouts++; m.timeouts >= maxTimeouts {
+		return fmt.Errorf("%w: %w", errTooSlow, err)
+	}
+
+	return err
+}
+
 // isFatal reports whether other requests are going to fail as well.
 func isFatal(err error) bool {
-	return errors.Is(err, grafana.ErrUnauthorized) || errors.Is(err, grafana.ErrTokenRejected) ||
+	return errors.Is(err, errTooSlow) ||
+		errors.Is(err, grafana.ErrUnauthorized) || errors.Is(err, grafana.ErrTokenRejected) ||
 		errors.Is(err, grafana.ErrUnavailable)
 }
+
+var errDeleting = errors.New("the object is still being deleted, it is created again after that")
 
 // apply creates or updates an object. Without sum, a checksum of the manifest
 // is used to detect changes.
@@ -367,6 +460,10 @@ func (m *Manifests) apply(
 		return false, err
 	}
 
+	if existing.GetDeletionTimestamp() != nil {
+		return false, errDeleting
+	}
+
 	desired, err := m.desired(manifest, existing, sum)
 	if err != nil {
 		return false, err
@@ -376,15 +473,25 @@ func (m *Manifests) apply(
 		return false, nil
 	}
 
+	revert := m.versions != nil && upToDate(existing, desired)
+	if revert {
+		logger.Warn("Reverting a change that was not made by the sidecar")
+	}
+
 	if !m.owns(gvk.GroupKind(), existing) && ownershipOf(gvk.GroupKind()) != ownedByName {
 		logger.Warn("Taking over an object that was not created by this provisioner")
 	}
 
-	if _, err := client.Update(ctx, desired, metav1.UpdateOptions{FieldValidation: m.fieldValidation}); err != nil {
+	result, err := client.Update(ctx, desired, metav1.UpdateOptions{FieldValidation: m.fieldValidation})
+	if err != nil {
 		return false, err
 	}
 
-	m.remember(ctx, client, desired)
+	m.remember(ctx, client, desired, result)
+
+	if revert {
+		m.rememberContent(ctx, client, desired.GetName())
+	}
 
 	logger.Info("Updated object")
 
@@ -400,11 +507,12 @@ func (m *Manifests) create(
 		return err
 	}
 
-	if _, err := client.Create(ctx, desired, metav1.CreateOptions{FieldValidation: m.fieldValidation}); err != nil {
+	result, err := client.Create(ctx, desired, metav1.CreateOptions{FieldValidation: m.fieldValidation})
+	if err != nil {
 		return err
 	}
 
-	m.remember(ctx, client, desired)
+	m.remember(ctx, client, desired, result)
 	logger.Info("Created object")
 
 	kind := manifest.GroupVersionKind().GroupKind()
@@ -422,7 +530,7 @@ func upToDate(existing, desired metav1.Object) bool {
 	have, want := existing.GetAnnotations(), desired.GetAnnotations()
 
 	return existing.GetLabels()[provisionerLabel] == desired.GetLabels()[provisionerLabel] &&
-		have[specChecksum] == want[specChecksum] && have[secureChecksum] == want[secureChecksum]
+		have[specChecksum] == want[specChecksum] && have[secureVersion] == want[secureVersion]
 }
 
 // desired returns the object to send. existing is nil if it has to be created.
@@ -431,11 +539,11 @@ func (m *Manifests) desired(manifest, existing *unstructured.Unstructured, sum s
 	delete(desired.Object, "status")
 	desired.SetNamespace(m.namespace)
 
-	secure := manifest.Object["secure"]
+	secure, _ := manifest.Object["secure"].(map[string]any) //nolint:errcheck // None then.
+	version := ""
 
-	secureSum, err := checksum(secure)
-	if err != nil {
-		return nil, err
+	if len(secure) > 0 {
+		version = m.origins[manifest].version()
 	}
 
 	if sum == "" {
@@ -443,6 +551,7 @@ func (m *Manifests) desired(manifest, existing *unstructured.Unstructured, sum s
 		delete(rest, "secure")
 		delete(rest, "status")
 
+		var err error
 		if sum, err = checksum(rest); err != nil {
 			return nil, err
 		}
@@ -460,7 +569,7 @@ func (m *Manifests) desired(manifest, existing *unstructured.Unstructured, sum s
 
 		// Grafana stores new secrets whenever it receives them and keeps the
 		// old ones if there are none, so they are only sent after a change.
-		if existing.GetAnnotations()[secureChecksum] == secureSum {
+		if existing.GetAnnotations()[secureVersion] == version {
 			delete(desired.Object, "secure")
 		} else {
 			removeSecure(desired, existing)
@@ -470,12 +579,12 @@ func (m *Manifests) desired(manifest, existing *unstructured.Unstructured, sum s
 	maps.Copy(lbls, manifest.GetLabels())
 	maps.Copy(annotations, manifest.GetAnnotations())
 
-	marks := m.marks(sum, secureSum)
+	marks := m.marks(sum, version)
 	maps.Copy(lbls, marks.GetLabels())
 	maps.Copy(annotations, marks.GetAnnotations())
 
-	if fields, ok := secure.(map[string]any); ok && len(fields) > 0 {
-		annotations[secureFields] = strings.Join(slices.Sorted(maps.Keys(fields)), ",")
+	if len(secure) > 0 {
+		annotations[secureFields] = strings.Join(slices.Sorted(maps.Keys(secure)), ",")
 	}
 
 	m.mark(manifest.GroupVersionKind().GroupKind(), annotations)
@@ -506,15 +615,19 @@ func removeSecure(desired, existing *unstructured.Unstructured) {
 	}
 }
 
-// noSecure is the checksum of a manifest without secure values.
-var noSecure, _ = checksum(nil) //nolint:errcheck // Always possible.
-
-// marks returns the labels and annotations that upToDate compares.
-func (m *Manifests) marks(specSum, secureSum string) *metav1.PartialObjectMetadata {
-	return &metav1.PartialObjectMetadata{
+// marks returns the labels and annotations that upToDate compares. version is
+// empty for a manifest without secure values.
+func (m *Manifests) marks(specSum, version string) *metav1.PartialObjectMetadata {
+	marks := &metav1.PartialObjectMetadata{
 		Labels:      map[string]string{managedByLabel: managedByValue, provisionerLabel: m.cfg.Name},
-		Annotations: map[string]string{specChecksum: specSum, secureChecksum: secureSum},
+		Annotations: map[string]string{specChecksum: specSum},
 	}
+
+	if version != "" {
+		marks.Annotations[secureVersion] = version
+	}
+
+	return marks
 }
 
 func copyGrafanaKeys(dst, src map[string]string) {
@@ -614,6 +727,8 @@ func (m *Manifests) prune(ctx context.Context, r config.GroupKind) (bool, error)
 	}
 
 	items, err := m.listMetadata(ctx, *gvr, selector)
+	err = m.check(ctx, err)
+
 	if kind == connectionKind && apierrors.IsForbidden(err) && !m.usesConnections() {
 		// Repositories that use an access token work without this permission.
 		m.logger.Warn("Not looking for old connections, because Grafana denied listing them", "error", err)
@@ -630,7 +745,7 @@ func (m *Manifests) prune(ctx context.Context, r config.GroupKind) (bool, error)
 		item := &items[i]
 		// Don't rely on the server for the decision to delete something.
 		if m.owns(kind, item) && m.manifests[kind][item.GetName()] == nil &&
-			item.GetDeletionTimestamp() == nil {
+			item.GetDeletionTimestamp() == nil && !m.claims.wantedByOthers(kind, item.GetName()) {
 			stale = append(stale, item.GetName())
 		}
 	}
@@ -640,7 +755,7 @@ func (m *Manifests) prune(ctx context.Context, r config.GroupKind) (bool, error)
 	changed := false
 
 	for _, name := range stale {
-		err := m.objects(*gvr).Delete(ctx, name, metav1.DeleteOptions{})
+		err := m.check(ctx, m.objects(*gvr).Delete(ctx, name, metav1.DeleteOptions{}))
 
 		if kind == connectionKind && apierrors.IsInvalid(err) {
 			// Somebody else created a repository that uses it. The next sync tries again.

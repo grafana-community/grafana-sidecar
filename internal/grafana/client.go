@@ -10,9 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/dynamic"
@@ -23,7 +25,10 @@ import (
 	"github.com/grafana-community/grafana-sidecar/internal/secretfile"
 )
 
-const maxErrorBody = 1024
+const (
+	maxErrorBody  = 1024
+	healthTimeout = 5 * time.Second
+)
 
 // ErrUnauthorized means that Grafana rejected the credentials. Retrying soon is
 // harmful, because Grafana locks the user after a few failed logins.
@@ -168,7 +173,7 @@ func (t *authTransport) send(req *http.Request, unauthorized error) (*http.Respo
 // Reload makes Grafana read provisioning files again. Grafana answers after it
 // has applied them.
 func (c *Client) Reload(ctx context.Context, path string) error {
-	return do(ctx, c.http, http.MethodPost, c.baseURL, path, nil, nil)
+	return c.do(ctx, http.MethodPost, path, nil, nil)
 }
 
 // Health returns an error if Grafana or its database is down.
@@ -199,6 +204,34 @@ func newRequest(ctx context.Context, method, address string, body any) (*http.Re
 	}
 
 	return req, nil
+}
+
+// do sends a request with credentials.
+func (c *Client) do(ctx context.Context, method, path string, body, into any) error {
+	return c.CheckTimeout(ctx, do(ctx, c.http, method, c.baseURL, path, body, into))
+}
+
+// IsTimeout reports whether Grafana did not answer in time.
+func IsTimeout(err error) bool {
+	netErr, ok := errors.AsType[net.Error](err)
+	return ok && netErr.Timeout()
+}
+
+// CheckTimeout returns ErrUnavailable if err is a timeout and Grafana doesn't
+// respond at all. Otherwise, only that one request took too long.
+func (c *Client) CheckTimeout(ctx context.Context, err error) error {
+	if ctx.Err() != nil || errors.Is(err, ErrUnavailable) || !IsTimeout(err) {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, healthTimeout)
+	defer cancel()
+
+	if c.Health(ctx) != nil {
+		return fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+
+	return err
 }
 
 func do(ctx context.Context, client *http.Client, method, baseURL, path string, body, into any) error {
@@ -244,7 +277,7 @@ func (c *Client) MinRefreshInterval(ctx context.Context) (string, error) {
 		MinRefreshInterval string `json:"minRefreshInterval"`
 	}
 
-	err := do(ctx, c.http, http.MethodGet, c.baseURL, "/api/frontend/settings", nil, &settings)
+	err := c.do(ctx, http.MethodGet, "/api/frontend/settings", nil, &settings)
 
 	return settings.MinRefreshInterval, err
 }
@@ -254,7 +287,7 @@ func (c *Client) MinRefreshInterval(ctx context.Context) (string, error) {
 func (c *Client) PreferredVersion(ctx context.Context, group string) (string, error) {
 	var g metav1.APIGroup
 
-	err := do(ctx, c.http, http.MethodGet, c.baseURL, "/apis/"+group, nil, &g)
+	err := c.do(ctx, http.MethodGet, "/apis/"+group, nil, &g)
 	if isNotFound(err) {
 		return "", nil
 	}
@@ -266,7 +299,7 @@ func (c *Client) PreferredVersion(ctx context.Context, group string) (string, er
 func (c *Client) ResourceName(ctx context.Context, group, version, kind string) (string, error) {
 	var list metav1.APIResourceList
 
-	err := do(ctx, c.http, http.MethodGet, c.baseURL, "/apis/"+group+"/"+version, nil, &list)
+	err := c.do(ctx, http.MethodGet, "/apis/"+group+"/"+version, nil, &list)
 	if isNotFound(err) {
 		return "", nil
 	}

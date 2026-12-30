@@ -40,7 +40,7 @@ func newAlerting(t *testing.T, client *fake.FakeDynamicClient) *Manifests {
 		`{group: rules.alerting.grafana.app, kind: AlertRule}]}]`), "default")
 	require.NoError(t, err)
 
-	return NewManifests(&cfg.Provisioners[0], &fakeAPI{client: client}, nil, slog.New(slog.DiscardHandler))
+	return NewManifests(&cfg.Provisioners[0], &fakeAPI{client: client}, &Registry{}, nil, slog.New(slog.DiscardHandler))
 }
 
 // newAlertingClient behaves like Grafana, which drops our labels and
@@ -61,7 +61,7 @@ func newAlertingClient(t *testing.T, existing ...runtime.Object) *fake.FakeDynam
 
 				annotations := obj.GetAnnotations()
 				delete(annotations, specChecksum)
-				delete(annotations, secureChecksum)
+				delete(annotations, secureVersion)
 				obj.SetAnnotations(annotations)
 				obj.SetLabels(nil)
 				obj.SetResourceVersion(strconv.Itoa(version))

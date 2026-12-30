@@ -126,13 +126,19 @@ func objectKey(obj *unstructured.Unstructured) string {
 
 func checksums(desired *unstructured.Unstructured) [2]string {
 	annotations := desired.GetAnnotations()
-	return [2]string{annotations[specChecksum], annotations[secureChecksum]}
+	return [2]string{annotations[specChecksum], annotations[secureVersion]}
 }
 
 // remember records the result of a create or update request. It reads the object
 // again, because the response can differ from what Grafana returns later.
-func (m *Manifests) remember(ctx context.Context, client dynamic.ResourceInterface, desired *unstructured.Unstructured) {
+func (m *Manifests) remember(
+	ctx context.Context, client dynamic.ResourceInterface, desired, updated *unstructured.Unstructured,
+) {
 	if ownershipOf(desired.GroupVersionKind().GroupKind()) == ownedByLabel {
+		if m.versions != nil {
+			m.versions[desired.GetName()] = versionOf(updated)
+		}
+
 		return
 	}
 
@@ -151,8 +157,73 @@ func (m *Manifests) remember(ctx context.Context, client dynamic.ResourceInterfa
 // checksums, this also notices changes by others.
 func (m *Manifests) unchanged(existing, desired *unstructured.Unstructured) bool {
 	if ownershipOf(desired.GroupVersionKind().GroupKind()) == ownedByLabel {
-		return upToDate(existing, desired)
+		return upToDate(existing, desired) &&
+			(!m.edited(existing, desired.GetAnnotations()[folderAnnotation]) || m.reverted(existing))
 	}
 
 	return m.applied[objectKey(desired)] == applied{checksums(desired), contentOf(existing)}
+}
+
+// version identifies the content of an object that keeps checksums. Others can
+// change the content without the checksum, but not without the generation.
+type version struct {
+	checksum   string
+	generation int64
+	// content is a checksum of what Grafana returned. It is only known after a
+	// change by others was reverted.
+	content string
+}
+
+func versionOf(obj metav1.Object) version {
+	return version{checksum: obj.GetAnnotations()[specChecksum], generation: obj.GetGeneration()}
+}
+
+// edited reports whether somebody else may have changed an object that has the
+// right checksum. folder is where it belongs.
+func (m *Manifests) edited(obj metav1.Object, folder string) bool {
+	if m.versions == nil {
+		return false
+	}
+
+	current := versionOf(obj)
+
+	last, ok := m.versions[obj.GetName()]
+	if !ok || last.checksum != current.checksum {
+		// It is from before a restart, or the sidecar of another replica was faster.
+		m.versions[obj.GetName()] = current
+		last = current
+	}
+
+	return last.generation != current.generation || obj.GetAnnotations()[folderAnnotation] != folder
+}
+
+// reverted reports whether the content of an edited object is right again. The
+// sidecars of several replicas would otherwise react to each other forever,
+// because every update increases the generation.
+func (m *Manifests) reverted(obj *unstructured.Unstructured) bool {
+	last := m.versions[obj.GetName()]
+	if last.content == "" || last.content != contentOf(obj) {
+		return false
+	}
+
+	last.generation = obj.GetGeneration()
+	m.versions[obj.GetName()] = last
+
+	return true
+}
+
+// rememberContent lets reverted recognize the content of an object that was just
+// updated.
+func (m *Manifests) rememberContent(ctx context.Context, client dynamic.ResourceInterface, name string) {
+	last := m.versions[name]
+
+	// Not from the response to the update, which can differ from this.
+	obj, err := client.Get(ctx, name, metav1.GetOptions{})
+	if err != nil || obj.GetGeneration() != last.generation {
+		m.logger.Debug("The content of an object is not known", "name", name, "error", err)
+		return
+	}
+
+	last.content = contentOf(obj)
+	m.versions[name] = last
 }

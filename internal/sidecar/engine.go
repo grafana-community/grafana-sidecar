@@ -463,13 +463,23 @@ func (e *Engine) finish(u *unit, publishErr error) {
 		return
 	}
 
-	if errors.Is(publishErr, errBlocked) {
+	blocked := errors.Is(publishErr, errBlocked)
+	if blocked && u.stageErr == nil {
 		u.retryAt = e.blockedUntil
 		return
 	}
 
 	u.backoff = min(max(u.backoff*2, minBackoff), maxBackoff)
 	u.retryAt = now.Add(u.backoff)
+
+	if blocked {
+		// Stage doesn't need Grafana, so it doesn't wait for it.
+		if e.blockedUntil.Before(u.retryAt) {
+			u.retryAt = e.blockedUntil
+		}
+
+		return
+	}
 
 	if publishErr != nil {
 		u.logger.Warn("Updating Grafana failed, trying again", "error", publishErr, "retryIn", u.backoff.String())

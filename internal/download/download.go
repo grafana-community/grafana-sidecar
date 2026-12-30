@@ -20,7 +20,8 @@ import (
 
 const (
 	parallel = 8
-	// budget bounds how long unreachable servers can delay everything else.
+	// budget bounds how long unreachable servers can delay everything else. It
+	// is longer if a single download may take longer.
 	budget  = 30 * time.Second
 	maxSize = 32 << 20
 
@@ -75,13 +76,19 @@ func New(cfg config.Downloads) *Client {
 
 // checkRedirect removes the headers of a Request as soon as a redirect led to
 // another host or to clear text. The standard library only does that for
-// well-known headers and other hosts.
+// well-known headers, and it considers subdomains to be the same host.
 func checkRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= maxRedirects {
 		return errors.New("too many redirects")
 	}
 
 	first := via[0]
+
+	// The standard library puts the previous URL there, which can contain a token.
+	if first.Header.Get("Referer") == "" {
+		req.Header.Del("Referer")
+	}
+
 	leaves := func(r *http.Request) bool {
 		return r.URL.Host != first.URL.Host || (first.URL.Scheme != r.URL.Scheme && r.URL.Scheme != "https")
 	}
@@ -100,7 +107,7 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 // FetchAll returns the results of all requests under the same keys and forgets
 // earlier downloads whose key is missing.
 func (c *Client) FetchAll(ctx context.Context, requests map[string]Request) map[string]Result {
-	ctx, cancel := context.WithTimeout(ctx, budget)
+	ctx, cancel := context.WithTimeout(ctx, max(budget, c.cfg.Timeout.Duration))
 	defer cancel()
 
 	var (

@@ -66,6 +66,9 @@ type Dashboards struct {
 	// failed has the sources that don't provide a valid dashboard.
 	failed  map[string]bool
 	refresh bool
+	// pending has the sources whose dashboard is not in Grafana, because the last
+	// Publish could not apply it.
+	pending map[string]bool
 }
 
 // dashboardSource is a file with a dashboard, or a download of one. It doesn't
@@ -106,13 +109,14 @@ func (s *dashboardSource) inspect(raw []byte) error {
 
 // NewDashboards creates a Dashboards provisioner.
 func NewDashboards(
-	cfg *config.Provisioner, downloads config.Downloads, api API, events *kube.Events, logger *slog.Logger,
+	cfg *config.Provisioner, downloads config.Downloads, api API, registry *Registry, events *kube.Events,
+	logger *slog.Logger,
 ) *Dashboards {
 	d := &Dashboards{
 		cfg:       cfg,
 		downloads: downloads,
 		client:    download.New(downloads),
-		manifests: NewManifests(cfg, api, events, logger),
+		manifests: NewManifests(cfg, api, registry, events, logger),
 		events:    events,
 		logger:    logger,
 	}
@@ -120,6 +124,7 @@ func NewDashboards(
 	// Grafana migrates old dashboards, but its validation expects the result of
 	// that. It rejects panels with a data source given by name, for example.
 	d.manifests.fieldValidation = metav1.FieldValidationIgnore
+	d.manifests.versions = map[string]version{}
 
 	for i := range cfg.Dashboards {
 		c := &cfg.Dashboards[i]
@@ -211,6 +216,13 @@ func (d *Dashboards) Stage(ctx context.Context, objects []kube.Object) error {
 
 		d.wanted[s.uid] = s
 	}
+
+	wanted := make(map[claim]bool, len(d.wanted))
+	for uid := range d.wanted {
+		wanted[claim{dashboardKind.GroupKind(), uid}] = true
+	}
+
+	d.manifests.claims.set(wanted, nil)
 
 	if len(errs) > 0 {
 		return &PartialError{Err: errors.Join(errs...)}
@@ -348,13 +360,15 @@ func (d *Dashboards) Publish(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 
+	d.manifests.timeouts = 0
+
 	gvr, err := d.resource(ctx, dashboardKind)
 	if err != nil {
 		return false, err
 	}
 
 	items, err := d.manifests.listMetadata(ctx, gvr, d.manifests.selector().String())
-	if err != nil {
+	if err = d.manifests.check(ctx, err); err != nil {
 		return false, fmt.Errorf("list dashboards: %w", err)
 	}
 
@@ -381,7 +395,18 @@ func (d *Dashboards) Publish(ctx context.Context) (bool, error) {
 				continue
 			}
 
-			err := client.Delete(ctx, name, metav1.DeleteOptions{})
+			if d.manifests.claims.wantedByOthers(dashboardKind.GroupKind(), name) {
+				continue
+			}
+
+			// The source has another UID now. Grafana keeps this dashboard until it
+			// has accepted the new one.
+			if d.pending[source] {
+				d.logger.Warn("Keeping dashboard, because its replacement could not be applied", "uid", name, "source", source)
+				continue
+			}
+
+			err := d.manifests.check(ctx, client.Delete(ctx, name, metav1.DeleteOptions{}))
 			if isFatal(err) {
 				return changed, err
 			}
@@ -411,9 +436,23 @@ func (d *Dashboards) applyAll(ctx context.Context, existing map[string]*metav1.P
 
 	plurals := map[schema.GroupVersionKind]string{}
 
+	d.pending = make(map[string]bool, len(d.wanted))
+	for _, w := range d.wanted {
+		d.pending[w.origin] = true
+	}
+
 	for _, name := range d.names() {
 		w := d.wanted[name]
 		uid := ""
+
+		if winner := d.manifests.claims.winner(dashboardKind.GroupKind(), name); winner != "" {
+			d.logger.Warn("Ignoring dashboard, because another provisioner provides the same UID",
+				"uid", name, "used", winner, "ignored", w.origin)
+			d.events.Failed(w.object, w.key, kube.ReasonDuplicate, errProvided(winner, dashboardKind.Kind, name))
+			delete(d.pending, w.origin)
+
+			continue
+		}
 
 		if w.folder != "" {
 			var err error
@@ -425,7 +464,7 @@ func (d *Dashboards) applyAll(ctx context.Context, existing map[string]*metav1.P
 			}
 
 			if uid, err = folders.ensure(ctx, w.folder); err != nil {
-				if isFatal(err) {
+				if err = d.manifests.check(ctx, err); isFatal(err) {
 					return changed, err
 				}
 
@@ -441,7 +480,8 @@ func (d *Dashboards) applyAll(ctx context.Context, existing map[string]*metav1.P
 			return changed, err
 		}
 
-		if e := existing[name]; e != nil && upToDate(e, d.manifests.marks(sum, noSecure)) {
+		if e := existing[name]; e != nil && e.GetDeletionTimestamp() == nil && upToDate(e, d.manifests.marks(sum, "")) && !d.manifests.edited(e, uid) {
+			delete(d.pending, w.origin)
 			continue
 		}
 
@@ -477,6 +517,7 @@ func (d *Dashboards) applyAll(ctx context.Context, existing map[string]*metav1.P
 		}
 
 		changed = changed || applied
+		err = d.manifests.check(ctx, err)
 
 		if isFatal(err) {
 			return changed, err
@@ -485,7 +526,11 @@ func (d *Dashboards) applyAll(ctx context.Context, existing map[string]*metav1.P
 		if err != nil {
 			errs = append(errs, fmt.Errorf("dashboard %s: %w", name, err))
 			d.events.Failed(w.object, w.key, kube.ReasonApplyFailed, err)
+
+			continue
 		}
+
+		delete(d.pending, w.origin)
 	}
 
 	return changed, joinErrors(errs)
@@ -587,6 +632,11 @@ type folderTree struct {
 
 type folderKey struct{ parent, title string }
 
+func keyOf(folder *unstructured.Unstructured) folderKey {
+	title, _, _ := unstructured.NestedString(folder.Object, "spec", "title") //nolint:errcheck // Same as a missing title.
+	return folderKey{parent: folder.GetAnnotations()[folderAnnotation], title: title}
+}
+
 func (d *Dashboards) loadFolders(ctx context.Context) (*folderTree, error) {
 	gvr, err := d.resource(ctx, folderKind)
 	if err != nil {
@@ -596,7 +646,7 @@ func (d *Dashboards) loadFolders(ctx context.Context) (*folderTree, error) {
 	client := d.manifests.objects(gvr)
 
 	items, err := listAll(ctx, client, "")
-	if err != nil {
+	if err = d.manifests.check(ctx, err); err != nil {
 		return nil, fmt.Errorf("list folders: %w", err)
 	}
 
@@ -609,8 +659,7 @@ func (d *Dashboards) loadFolders(ctx context.Context) (*folderTree, error) {
 	})
 
 	for i := range items {
-		title, _, _ := unstructured.NestedString(items[i].Object, "spec", "title") //nolint:errcheck // Same as a missing title.
-		key := folderKey{parent: items[i].GetAnnotations()[folderAnnotation], title: title}
+		key := keyOf(&items[i])
 
 		if _, ok := tree.uids[key]; !ok {
 			tree.uids[key] = items[i].GetName()
@@ -635,6 +684,11 @@ func (t *folderTree) ensure(ctx context.Context, folder string) (string, error) 
 
 		uid, ok := t.uids[key]
 		if !ok {
+			// A second folder with the title would remain after the manifest was applied.
+			if t.owner.manifests.claims.definesFolder(key) {
+				return "", fmt.Errorf("waiting for folder %q, because its manifest is not applied yet", title)
+			}
+
 			uid = stableUID("folder " + parent + "/" + title)
 
 			manifest := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"title": title}}}

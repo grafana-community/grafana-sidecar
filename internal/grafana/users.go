@@ -16,7 +16,7 @@ func (c *Client) UserID(ctx context.Context, login string) (int64, error) {
 	}
 
 	path := "/api/users/lookup?loginOrEmail=" + url.QueryEscape(login)
-	if err := do(ctx, c.http, http.MethodGet, c.baseURL, path, nil, &user); err != nil {
+	if err := c.do(ctx, http.MethodGet, path, nil, &user); err != nil {
 		return 0, err
 	}
 
@@ -79,5 +79,5 @@ func (c *Client) logout(ctx context.Context, cookies []*http.Cookie) {
 func (c *Client) SetPassword(ctx context.Context, userID int64, password string) error {
 	path := fmt.Sprintf("/api/admin/users/%d/password", userID)
 
-	return do(ctx, c.http, http.MethodPut, c.baseURL, path, map[string]string{"password": password}, nil)
+	return c.do(ctx, http.MethodPut, path, map[string]string{"password": password}, nil)
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -43,6 +44,7 @@ type fakeAPI struct {
 
 func (f *fakeAPI) PreferredVersion(context.Context, string) (string, error) { return "v0alpha1", f.err }
 func (f *fakeAPI) MinRefreshInterval(context.Context) (string, error)       { return "5s", f.err }
+func (f *fakeAPI) CheckTimeout(_ context.Context, err error) error          { return err }
 func (f *fakeAPI) Dynamic() dynamic.Interface                               { return f.client }
 func (f *fakeAPI) Metadata() metadata.Interface                             { return &fakeMetadata{client: f.client} }
 
@@ -76,7 +78,7 @@ func (f *fakeMetadata) List(ctx context.Context, opts metav1.ListOptions) (*meta
 	for i := range list.Items {
 		item := &list.Items[i]
 		result.Items = append(result.Items, metav1.PartialObjectMetadata{
-			Name: item.GetName(), Namespace: item.GetNamespace(), UID: item.GetUID(), ResourceVersion: item.GetResourceVersion(),
+			Name: item.GetName(), Generation: item.GetGeneration(), Namespace: item.GetNamespace(), UID: item.GetUID(), ResourceVersion: item.GetResourceVersion(),
 			Labels: item.GetLabels(), Annotations: item.GetAnnotations(), DeletionTimestamp: item.GetDeletionTimestamp(),
 		})
 	}
@@ -106,7 +108,7 @@ func newManifests(t *testing.T, existing ...runtime.Object) (*Manifests, *fake.F
 			repositories: "RepositoryList", connections: "ConnectionList",
 		}, existing...)
 
-	return NewManifests(&cfg.Provisioners[0], &fakeAPI{client: client}, nil, slog.New(slog.DiscardHandler)), client
+	return NewManifests(&cfg.Provisioners[0], &fakeAPI{client: client}, &Registry{}, nil, slog.New(slog.DiscardHandler)), client
 }
 
 func repository(name, title, token string) string {
@@ -129,7 +131,10 @@ func syncManifests(t *testing.T, m *Manifests, content ...string) (bool, error) 
 		data[string(rune('a'+i))] = c
 	}
 
-	require.NoError(t, m.Stage(t.Context(), []kube.Object{object("cm", data)}))
+	obj := object("cm", data)
+	obj.UID, obj.ResourceVersion = "uid", strings.Join(content, "")
+
+	require.NoError(t, m.Stage(t.Context(), []kube.Object{obj}))
 
 	return m.Publish(t.Context())
 }
@@ -177,7 +182,7 @@ func TestManifestsLifecycle(t *testing.T) {
 	// What Grafana adds has to survive an update.
 	created.SetFinalizers([]string{"cleanup"})
 	created.SetAnnotations(map[string]string{
-		"grafana.app/createdBy": "me", secureChecksum: created.GetAnnotations()[secureChecksum],
+		"grafana.app/createdBy": "me", secureVersion: created.GetAnnotations()[secureVersion],
 		specChecksum: created.GetAnnotations()[specChecksum], "old": "x",
 	})
 
@@ -193,6 +198,22 @@ func TestManifestsLifecycle(t *testing.T) {
 	assert.True(t, changed)
 
 	update := lastUpdate(t, client)
+	assert.Contains(t, update.Object, "secure", "the resource with the secrets has changed")
+
+	// Somebody removes a mark.
+	unmarked := get(t, client, "a")
+	annotations := unmarked.GetAnnotations()
+	delete(annotations, specChecksum)
+	unmarked.SetAnnotations(annotations)
+
+	_, err = client.Resource(repositories).Namespace("org-2").Update(t.Context(), unmarked, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	changed, err = syncManifests(t, m, repository("a", "two", "x"))
+	require.NoError(t, err)
+	assert.True(t, changed)
+
+	update = lastUpdate(t, client)
 	assert.NotContains(t, update.Object, "secure", "unchanged secrets are not sent again")
 	assert.Equal(t, []string{"cleanup"}, update.GetFinalizers())
 	assert.Equal(t, "me", update.GetAnnotations()["grafana.app/createdBy"])
@@ -535,7 +556,7 @@ func TestManifestsExportedObject(t *testing.T) {
 
 	_, err := syncManifests(t, m, `apiVersion: provisioning.grafana.app/v0alpha1
 kind: Repository
-metadata: {name: a, uid: x, resourceVersion: "5", generation: 2, creationTimestamp: "2026-01-01T00:00:00Z", managedFields: [{manager: x}]}
+metadata: {name: a, uid: x, labels: {grafana.app/deprecatedInternalID: "7", team: a}, annotations: {grafana.app/createdBy: me, grafana.app/updatedBy: me, grafana.app/updatedTimestamp: now, grafana.app/folder: f}, resourceVersion: "5", generation: 2, creationTimestamp: "2026-01-01T00:00:00Z", managedFields: [{manager: x}]}
 status: {x: y}
 `)
 	require.NoError(t, err)
@@ -545,6 +566,13 @@ status: {x: y}
 	assert.Empty(t, created.GetManagedFields())
 	assert.Zero(t, created.GetGeneration())
 	assert.NotContains(t, created.Object, "status")
+	assert.NotContains(t, created.GetLabels(), "grafana.app/deprecatedInternalID")
+	assert.Equal(t, "a", created.GetLabels()["team"])
+	assert.Equal(t, "f", created.GetAnnotations()[folderAnnotation])
+
+	for _, key := range serverAnnotations {
+		assert.NotContains(t, created.GetAnnotations(), key)
+	}
 }
 
 func TestPruneStopsWhenCredentialsAreRejected(t *testing.T) {
@@ -570,4 +598,52 @@ func TestPruneStopsWhenCredentialsAreRejected(t *testing.T) {
 	_, err = d.Publish(t.Context())
 	require.ErrorIs(t, err, grafana.ErrUnauthorized)
 	assert.Equal(t, []string{"delete dashboards"}, changes(client))
+}
+
+func TestManifestsDoNotRevealSecrets(t *testing.T) {
+	t.Parallel()
+
+	m, client := newManifests(t)
+	obj := object("cm", map[string]string{"a": repository("a", "one", "hunter2")})
+	obj.UID, obj.ResourceVersion = "uid", "7"
+
+	require.NoError(t, m.Stage(t.Context(), []kube.Object{obj}))
+	_, err := m.Publish(t.Context())
+	require.NoError(t, err)
+
+	created := get(t, client, "a").GetAnnotations()
+	assert.Equal(t, "uid/7", created[secureVersion])
+
+	// Other annotations must not depend on the secret either.
+	m, client = newManifests(t)
+	obj = object("cm", map[string]string{"a": repository("a", "one", "other")})
+	obj.UID, obj.ResourceVersion = "uid", "7"
+
+	require.NoError(t, m.Stage(t.Context(), []kube.Object{obj}))
+	_, err = m.Publish(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, created, get(t, client, "a").GetAnnotations())
+}
+
+func TestObjectThatIsBeingDeleted(t *testing.T) {
+	t.Parallel()
+
+	m, client := newManifests(t)
+	_, err := syncManifests(t, m, repository("a", "x", "x"))
+	require.NoError(t, err)
+
+	obj := get(t, client, "a")
+	now := metav1.Now()
+	obj.SetDeletionTimestamp(&now)
+	_, err = client.Resource(repositories).Namespace("org-2").Update(t.Context(), obj, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	_, err = syncManifests(t, m, repository("a", "x", "x"))
+	require.ErrorIs(t, err, errDeleting, "it has to be tried again")
+
+	require.NoError(t, client.Resource(repositories).Namespace("org-2").Delete(t.Context(), "a", metav1.DeleteOptions{}))
+
+	changed, err := m.Publish(t.Context())
+	require.NoError(t, err)
+	assert.True(t, changed)
 }
