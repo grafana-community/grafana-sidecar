@@ -44,6 +44,7 @@ type fakeAPI struct {
 
 func (f *fakeAPI) PreferredVersion(context.Context, string) (string, error) { return "v0alpha1", f.err }
 func (f *fakeAPI) MinRefreshInterval(context.Context) (string, error)       { return "5s", f.err }
+func (f *fakeAPI) CheckTimeout(_ context.Context, err error) error          { return err }
 func (f *fakeAPI) Dynamic() dynamic.Interface                               { return f.client }
 func (f *fakeAPI) Metadata() metadata.Interface                             { return &fakeMetadata{client: f.client} }
 
@@ -107,7 +108,7 @@ func newManifests(t *testing.T, existing ...runtime.Object) (*Manifests, *fake.F
 			repositories: "RepositoryList", connections: "ConnectionList",
 		}, existing...)
 
-	return NewManifests(&cfg.Provisioners[0], &fakeAPI{client: client}, nil, slog.New(slog.DiscardHandler)), client
+	return NewManifests(&cfg.Provisioners[0], &fakeAPI{client: client}, &Registry{}, nil, slog.New(slog.DiscardHandler)), client
 }
 
 func repository(name, title, token string) string {
@@ -555,7 +556,7 @@ func TestManifestsExportedObject(t *testing.T) {
 
 	_, err := syncManifests(t, m, `apiVersion: provisioning.grafana.app/v0alpha1
 kind: Repository
-metadata: {name: a, uid: x, resourceVersion: "5", generation: 2, creationTimestamp: "2026-01-01T00:00:00Z", managedFields: [{manager: x}]}
+metadata: {name: a, uid: x, labels: {grafana.app/deprecatedInternalID: "7", team: a}, annotations: {grafana.app/createdBy: me, grafana.app/updatedBy: me, grafana.app/updatedTimestamp: now, grafana.app/folder: f}, resourceVersion: "5", generation: 2, creationTimestamp: "2026-01-01T00:00:00Z", managedFields: [{manager: x}]}
 status: {x: y}
 `)
 	require.NoError(t, err)
@@ -565,6 +566,13 @@ status: {x: y}
 	assert.Empty(t, created.GetManagedFields())
 	assert.Zero(t, created.GetGeneration())
 	assert.NotContains(t, created.Object, "status")
+	assert.NotContains(t, created.GetLabels(), "grafana.app/deprecatedInternalID")
+	assert.Equal(t, "a", created.GetLabels()["team"])
+	assert.Equal(t, "f", created.GetAnnotations()[folderAnnotation])
+
+	for _, key := range serverAnnotations {
+		assert.NotContains(t, created.GetAnnotations(), key)
+	}
 }
 
 func TestPruneStopsWhenCredentialsAreRejected(t *testing.T) {
@@ -615,4 +623,27 @@ func TestManifestsDoNotRevealSecrets(t *testing.T) {
 	_, err = m.Publish(t.Context())
 	require.NoError(t, err)
 	assert.Equal(t, created, get(t, client, "a").GetAnnotations())
+}
+
+func TestObjectThatIsBeingDeleted(t *testing.T) {
+	t.Parallel()
+
+	m, client := newManifests(t)
+	_, err := syncManifests(t, m, repository("a", "x", "x"))
+	require.NoError(t, err)
+
+	obj := get(t, client, "a")
+	now := metav1.Now()
+	obj.SetDeletionTimestamp(&now)
+	_, err = client.Resource(repositories).Namespace("org-2").Update(t.Context(), obj, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	_, err = syncManifests(t, m, repository("a", "x", "x"))
+	require.ErrorIs(t, err, errDeleting, "it has to be tried again")
+
+	require.NoError(t, client.Resource(repositories).Namespace("org-2").Delete(t.Context(), "a", metav1.DeleteOptions{}))
+
+	changed, err := m.Publish(t.Context())
+	require.NoError(t, err)
+	assert.True(t, changed)
 }

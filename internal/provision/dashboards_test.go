@@ -49,7 +49,7 @@ func newDashboards(t *testing.T, client *fake.FakeDynamicClient, change func(*co
 		change(p)
 	}
 
-	return NewDashboards(p, cfg.Downloads, &fakeAPI{client: client}, nil, slog.New(slog.DiscardHandler))
+	return NewDashboards(p, cfg.Downloads, &fakeAPI{client: client}, &Registry{}, nil, slog.New(slog.DiscardHandler))
 }
 
 func syncDashboards(t *testing.T, d *Dashboards, objects ...kube.Object) bool {

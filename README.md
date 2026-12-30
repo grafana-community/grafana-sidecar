@@ -135,7 +135,7 @@ provisioners:
 | `target`             | `api`                          | `files` writes files instead, see below.                               |
 | `folder`             |                                | Folder in Grafana, such as `Team/Service`. The default is the top level. |
 | `folderAnnotation`   | `k8s-sidecar-target-directory` | Annotation of a resource with another folder, relative to `folder`, or from the top level if it starts with `/`. |
-| `folderBase`         | `/tmp/dashboards`              | Removed from absolute paths, so that annotations for k8s-sidecar work: `/tmp/dashboards/Team` is the same as `Team`. |
+| `folderBase`         | `/tmp/dashboards`              | Removed from absolute paths, so that annotations for k8s-sidecar work: `/tmp/dashboards/Team` is the same as `Team`. As in k8s-sidecar, absolute paths ignore `folderPerNamespace`. |
 | `folderPerNamespace` | `false`                        | Put dashboards into a subfolder named after the namespace.             |
 | `prune`              | `true`                         | Delete dashboards whose source was removed.                            |
 | `resyncInterval`     | `10m`                          | How often to look for dashboards that somebody else changed or deleted. |
@@ -143,6 +143,7 @@ provisioners:
 - Folders are found by their titles and created if they are missing. They are never deleted. If several folders have the
   same title, the oldest one is used.
 - The folder `General` is the top level, as in Grafana.
+- A dashboard with the `uid` of an existing one replaces it, and is deleted together with its source.
 - A dashboard without a `uid` gets one that depends on where it comes from.
 - Grafana shows the dashboards as provisioned and rejects changes in the UI.
 - If a dashboard becomes invalid, can't be downloaded or is rejected by Grafana, the last version stays in Grafana. This
@@ -273,15 +274,19 @@ provisioners:
 | `prune`          | `true`  | Delete objects this provisioner created when their manifest is gone.                |
 | `resyncInterval` | `10m`   | How often to look for objects that are missing in Grafana.                          |
 
-- Objects that were not created by the provisioner are never deleted. An object with the name of a manifest is taken over.
+- Objects that were not created by the provisioner are never deleted. An object with the name of a manifest is taken over, and is then deleted together with it.
 - Nothing is deleted while any manifest is invalid or could not be applied.
 - Changes made in the Grafana UI are kept until the manifest changes.
 - `secure` values are only sent after the ConfigMap or Secret that contains them has changed. An annotation of the object
   has the UID and the version of that resource, but nothing that depends on the values. Values that are removed from the
   manifest are also removed in Grafana.
 - An object without the annotation `grafana.app/folder` is at the top level.
-- Objects exported from Grafana can be used as manifests. Fields that only Grafana sets, such as `uid`, are ignored.
-- Manifests are applied before alerting and dashboards, which can use their folders.
+- Objects exported from Grafana can be used as manifests. Fields, labels and annotations that only
+  Grafana sets, such as `uid` or `grafana.app/createdBy`, are ignored.
+- Manifests are applied before alerting and dashboards, which can use their folders. While the manifest of a folder can't
+  be applied, its dashboards wait for it.
+- If several provisioners of an organization provide the same object, a warning is logged and one of them always wins. This
+  also applies to dashboards with the same `uid`.
 
 #### Alerting through the API
 

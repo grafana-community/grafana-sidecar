@@ -133,6 +133,7 @@ func newEngine(
 		return nil, err
 	}
 
+	claims := &provision.Registry{}
 	engine := sidecar.NewEngine(cfg.Sync.Debounce.Duration, cfg.Sync.MaxDelay.Duration, registry, logger)
 
 	for i := range cfg.Provisioners {
@@ -148,9 +149,9 @@ func newEngine(
 		case p.Type == config.TypeAdminPassword:
 			provisioner = provision.NewAdminPassword(grafanaClient, log)
 		case p.Type == config.TypeDashboards && !p.WritesFiles():
-			provisioner = provision.NewDashboards(p, cfg.Downloads, grafanaClient, events, log)
+			provisioner = provision.NewDashboards(p, cfg.Downloads, grafanaClient, claims, events, log)
 		case !p.WritesFiles():
-			provisioner = provision.NewManifests(p, grafanaClient, events, log)
+			provisioner = provision.NewManifests(p, grafanaClient, claims, events, log)
 		default:
 			var reloader provision.Reloader
 			if !once {

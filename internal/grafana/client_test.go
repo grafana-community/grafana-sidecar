@@ -3,6 +3,7 @@ package grafana
 import (
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -117,19 +118,28 @@ func TestReloadErrors(t *testing.T) {
 	require.ErrorIs(t, newClient(t, closed.URL, nil).Reload(t.Context(), "/"), ErrUnavailable)
 }
 
-func TestReloadTimeoutIsNotUnavailable(t *testing.T) {
+func TestReloadTimeout(t *testing.T) {
 	t.Parallel()
 
-	done := make(chan struct{})
-	url := serve(t, func(http.ResponseWriter, *http.Request) { <-done })
+	for _, healthy := range []bool{true, false} {
+		server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			if healthy && r.URL.Path == "/api/health" {
+				return
+			}
 
-	t.Cleanup(func() { close(done) })
+			select {
+			case <-r.Context().Done():
+			case <-time.After(10 * time.Second):
+			}
+		}))
+		t.Cleanup(server.Close)
 
-	client := newClient(t, url, func(c *config.Grafana) { c.Timeout.Duration = 50 * time.Millisecond })
-
-	err := client.Reload(t.Context(), "/")
-	require.Error(t, err)
-	require.NotErrorIs(t, err, ErrUnavailable)
+		client := newClient(t, server.URL, func(c *config.Grafana) { c.Timeout.Duration = 100 * time.Millisecond })
+		err := client.Reload(t.Context(), "/")
+		require.Error(t, err)
+		assert.True(t, IsTimeout(err))
+		assert.Equal(t, !healthy, errors.Is(err, ErrUnavailable), "a slow reload must not stop everything else")
+	}
 }
 
 func TestDiscovery(t *testing.T) {
