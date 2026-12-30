@@ -186,7 +186,7 @@ func TestManifestsFailedLoadDeletesNothing(t *testing.T) {
 	require.True(t, changed)
 
 	s.err = errUnavailable
-	restarted := NewManifests(m.cfg, &fakeAPI{client: client}, m.logger)
+	restarted := NewManifests(m.cfg, &fakeAPI{client: client}, nil, m.logger)
 
 	for _, m := range []*Manifests{m, restarted} {
 		require.ErrorIs(t, m.Stage(t.Context(), []kube.Object{s.object("a", "2")}), errUnavailable)

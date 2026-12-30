@@ -67,11 +67,14 @@ type Manifests struct {
 	cfg       *config.Provisioner
 	namespace string
 	grafana   API
+	events    *kube.Events
 	logger    *slog.Logger
 
 	contents objectCache[manifestSource]
 	// manifests is nil until all resources have been read once.
 	manifests map[schema.GroupKind]map[string]*unstructured.Unstructured
+	// origins has the place where every manifest was found.
+	origins map[*unstructured.Unstructured]origin
 	// complete is false if a manifest is invalid. It might belong to an existing
 	// object then, so nothing is deleted.
 	complete bool
@@ -82,14 +85,22 @@ type Manifests struct {
 	fieldValidation string
 }
 
+type origin struct {
+	object *kube.Object
+	key    string
+}
+
 type manifestSource struct {
 	object  kube.Object
 	content kube.Content
 }
 
 // NewManifests creates a Manifests provisioner.
-func NewManifests(cfg *config.Provisioner, api API, logger *slog.Logger) *Manifests {
-	return &Manifests{cfg: cfg, namespace: cfg.Organization.Namespace(), grafana: api, logger: logger, applied: map[string]applied{}}
+func NewManifests(cfg *config.Provisioner, api API, events *kube.Events, logger *slog.Logger) *Manifests {
+	return &Manifests{
+		cfg: cfg, namespace: cfg.Organization.Namespace(), grafana: api, events: events, logger: logger,
+		applied: map[string]applied{},
+	}
 }
 
 // Stage parses all manifests. Invalid ones are logged and skipped. If a resource
@@ -104,6 +115,7 @@ func (m *Manifests) Stage(ctx context.Context, objects []kube.Object) error {
 	}
 
 	m.complete = true
+	m.origins = map[*unstructured.Unstructured]origin{}
 	m.manifests = make(map[schema.GroupKind]map[string]*unstructured.Unstructured, len(m.cfg.Resources))
 
 	for _, r := range m.cfg.Resources {
@@ -128,6 +140,7 @@ func (m *Manifests) add(obj *kube.Object, key string, data []byte) {
 		m.complete = false
 
 		logger.Error("Skipping key", "error", err)
+		m.events.Failed(obj, key, kube.ReasonInvalid, err)
 
 		return
 	}
@@ -149,6 +162,7 @@ func (m *Manifests) add(obj *kube.Object, key string, data []byte) {
 			m.complete = false
 
 			logger.Error("Skipping invalid YAML", "error", err)
+			m.events.Failed(obj, key, kube.ReasonInvalid, fmt.Errorf("invalid YAML: %w", err))
 
 			return
 		}
@@ -161,8 +175,23 @@ func (m *Manifests) add(obj *kube.Object, key string, data []byte) {
 			m.complete = false
 
 			logger.Error("Skipping manifest", "error", err)
+			m.events.Failed(obj, key, reasonOf(err), err)
+
+			continue
 		}
+
+		m.origins[manifest] = origin{object: obj, key: key}
 	}
+}
+
+var errDuplicate = errors.New("defined more than once")
+
+func reasonOf(err error) kube.Reason {
+	if errors.Is(err, errDuplicate) {
+		return kube.ReasonDuplicate
+	}
+
+	return kube.ReasonInvalid
 }
 
 func (m *Manifests) addManifest(manifest *unstructured.Unstructured) error {
@@ -180,7 +209,7 @@ func (m *Manifests) addManifest(manifest *unstructured.Unstructured) error {
 	}
 
 	if _, ok := byName[name]; ok {
-		return fmt.Errorf("%s %q is defined more than once, using the oldest one", gvk.Kind, name)
+		return fmt.Errorf("%s %q is %w, using the oldest one", gvk.Kind, name, errDuplicate)
 	}
 
 	byName[name] = manifest
@@ -234,10 +263,13 @@ func (m *Manifests) applyAll(ctx context.Context) (bool, error) {
 
 		for _, name := range slices.Sorted(maps.Keys(m.manifests[kind])) {
 			manifest := m.manifests[kind][name]
+			source := m.origins[manifest]
 
 			if kind == repositoryKind && failedConnections[connectionOf(manifest)] {
 				m.logger.Warn("Skipping repository, because its connection could not be applied",
 					"name", name, "connection", connectionOf(manifest))
+				m.events.Failed(source.object, source.key, kube.ReasonApplyFailed,
+					fmt.Errorf("skipped %s %q, because its connection %q could not be applied", r.Kind, name, connectionOf(manifest)))
 
 				continue
 			}
@@ -254,7 +286,9 @@ func (m *Manifests) applyAll(ctx context.Context) (bool, error) {
 					failedConnections[name] = true
 				}
 
-				errs = append(errs, fmt.Errorf("apply %s %q: %w", r.Kind, name, err))
+				err = fmt.Errorf("apply %s %q: %w", r.Kind, name, err)
+				errs = append(errs, err)
+				m.events.Failed(source.object, source.key, kube.ReasonApplyFailed, err)
 			}
 		}
 	}

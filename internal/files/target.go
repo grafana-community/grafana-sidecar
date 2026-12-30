@@ -29,6 +29,15 @@ type PathError struct{ Errs []error }
 func (e *PathError) Error() string   { return errors.Join(e.Errs...).Error() }
 func (e *PathError) Unwrap() []error { return e.Errs }
 
+// FileError is an entry of PathError.
+type FileError struct {
+	Op, Path string
+	Err      error
+}
+
+func (e *FileError) Error() string { return e.Op + " " + e.Path + ": " + e.Err.Error() }
+func (e *FileError) Unwrap() error { return e.Err }
+
 // File is the desired content of a file. It is only read if the file on disk is
 // different.
 type File struct {
@@ -232,7 +241,7 @@ func (t *Target) Apply(desired map[string]File, keep map[string]bool) error {
 		}
 
 		if err != nil {
-			errs = append(errs, fmt.Errorf("write %s: %w", path, err))
+			errs = append(errs, &FileError{Op: "write", Path: path, Err: err})
 			continue
 		}
 
@@ -253,7 +262,7 @@ func (t *Target) Apply(desired map[string]File, keep map[string]bool) error {
 		}
 
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			errs = append(errs, fmt.Errorf("remove %s: %w", path, err))
+			errs = append(errs, &FileError{Op: "remove", Path: path, Err: err})
 			tracked = append(tracked, path)
 
 			continue

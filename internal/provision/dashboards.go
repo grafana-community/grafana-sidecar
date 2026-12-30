@@ -52,6 +52,7 @@ type Dashboards struct {
 	downloads config.Downloads
 	client    *download.Client
 	manifests *Manifests
+	events    *kube.Events
 	logger    *slog.Logger
 
 	configured []dashboardSource
@@ -102,13 +103,14 @@ func (s *dashboardSource) inspect(raw []byte) error {
 
 // NewDashboards creates a Dashboards provisioner.
 func NewDashboards(
-	cfg *config.Provisioner, downloads config.Downloads, api API, logger *slog.Logger,
+	cfg *config.Provisioner, downloads config.Downloads, api API, events *kube.Events, logger *slog.Logger,
 ) *Dashboards {
 	d := &Dashboards{
 		cfg:       cfg,
 		downloads: downloads,
 		client:    download.New(downloads),
-		manifests: NewManifests(cfg, api, logger),
+		manifests: NewManifests(cfg, api, events, logger),
+		events:    events,
 		logger:    logger,
 	}
 
@@ -179,11 +181,13 @@ func (d *Dashboards) Stage(ctx context.Context, objects []kube.Object) error {
 
 			if result.Err != nil {
 				errs = append(errs, fmt.Errorf("%s: %w", s.origin, result.Err))
+				d.events.Failed(s.object, s.key, kube.ReasonDownloadFailed, result.Err)
 			}
 
 			if result.Data != nil {
 				if err := s.inspect(result.Data); err != nil {
 					d.logger.Error("Skipping invalid dashboard", "source", s.origin, "error", err)
+					d.events.Failed(s.object, s.key, kube.ReasonInvalid, err)
 				}
 			}
 		}
@@ -196,6 +200,8 @@ func (d *Dashboards) Stage(ctx context.Context, objects []kube.Object) error {
 		if other := d.wanted[s.uid]; other != nil {
 			d.logger.Warn("The same dashboard is provided more than once",
 				"uid", s.uid, "used", other.origin, "ignored", s.origin)
+			d.events.Failed(s.object, s.key, kube.ReasonDuplicate,
+				fmt.Errorf("ignored, because %s provides a dashboard with the same UID %q", other.origin, s.uid))
 
 			continue
 		}
@@ -237,6 +243,7 @@ func (d *Dashboards) read(obj *kube.Object, content kube.Content) []dashboardSou
 		if path.Ext(strings.TrimSuffix(filename, gzipSuffix)) != dashboardExt {
 			d.logger.Warn("Skipping key, because its name doesn't end in .json or .json.gz",
 				"resource", obj.String(), "key", key)
+			d.events.Failed(obj, key, kube.ReasonInvalid, errors.New("the name doesn't end in .json or .json.gz"))
 
 			continue
 		}
@@ -244,6 +251,7 @@ func (d *Dashboards) read(obj *kube.Object, content kube.Content) []dashboardSou
 		if s.download == "" {
 			if err := s.inspect(data); err != nil {
 				d.logger.Error("Skipping invalid dashboard", "source", s.origin, "error", err)
+				d.events.Failed(obj, key, kube.ReasonInvalid, err)
 			}
 		}
 
@@ -414,6 +422,7 @@ func (d *Dashboards) applyAll(ctx context.Context, existing map[string]*metav1.P
 				}
 
 				errs = append(errs, fmt.Errorf("dashboard %s: %w", name, err))
+				d.events.Failed(w.object, w.key, kube.ReasonApplyFailed, err)
 
 				continue
 			}
@@ -467,6 +476,7 @@ func (d *Dashboards) applyAll(ctx context.Context, existing map[string]*metav1.P
 
 		if err != nil {
 			errs = append(errs, fmt.Errorf("dashboard %s: %w", name, err))
+			d.events.Failed(w.object, w.key, kube.ReasonApplyFailed, err)
 		}
 	}
 

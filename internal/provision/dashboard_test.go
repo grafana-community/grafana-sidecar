@@ -165,6 +165,6 @@ func TestFilesDashboardOutsideOfFolders(t *testing.T) {
 		Dashboards: []config.Dashboard{{Path: "../a.json", URL: "http://x"}},
 	}
 
-	_, err := NewFiles(&p, config.Downloads{}, nil, nil)
+	_, err := NewFiles(&p, config.Downloads{}, nil, nil, nil)
 	require.ErrorContains(t, err, "outside")
 }

@@ -95,7 +95,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	registry.MustRegister(
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 
-	engine, err := newEngine(cfg, *once, registry, logger)
+	engine, err := newEngine(ctx, cfg, *once, registry, logger)
 	if err != nil {
 		return err
 	}
@@ -108,16 +108,23 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 }
 
 func newEngine(
-	cfg *config.Config, once bool, registry prometheus.Registerer, logger *slog.Logger,
+	ctx context.Context, cfg *config.Config, once bool, registry prometheus.Registerer, logger *slog.Logger,
 ) (*sidecar.Engine, error) {
 	var (
 		kubeClient *kube.Client
+		events     *kube.Events
 		err        error
 	)
 
 	if slices.ContainsFunc(cfg.Provisioners, func(p config.Provisioner) bool { return p.Resource != config.ResourceNone }) {
 		if kubeClient, err = kube.NewClient(cfg.Kubernetes.InsecureSkipVerify); err != nil {
 			return nil, err
+		}
+
+		// An init container ends before the events are sent. The normal one finds
+		// the same failures.
+		if cfg.Kubernetes.Events && !once {
+			events = kube.NewEvents(ctx, kubeClient)
 		}
 	}
 
@@ -141,16 +148,16 @@ func newEngine(
 		case p.Type == config.TypeAdminPassword:
 			provisioner = provision.NewAdminPassword(grafanaClient, log)
 		case p.Type == config.TypeDashboards && !p.WritesFiles():
-			provisioner = provision.NewDashboards(p, cfg.Downloads, grafanaClient, log)
+			provisioner = provision.NewDashboards(p, cfg.Downloads, grafanaClient, events, log)
 		case !p.WritesFiles():
-			provisioner = provision.NewManifests(p, grafanaClient, log)
+			provisioner = provision.NewManifests(p, grafanaClient, events, log)
 		default:
 			var reloader provision.Reloader
 			if !once {
 				reloader = grafanaClient
 			}
 
-			if provisioner, err = provision.NewFiles(p, cfg.Downloads, reloader, log); err != nil {
+			if provisioner, err = provision.NewFiles(p, cfg.Downloads, reloader, events, log); err != nil {
 				return nil, fmt.Errorf("provisioner %s: %w", p.Name, err)
 			}
 		}

@@ -38,7 +38,7 @@ func newFiles(t *testing.T, dir string, reloader Reloader, change func(*config.P
 		change(p)
 	}
 
-	files, err := NewFiles(p, cfg.Downloads, reloader, slog.New(slog.DiscardHandler))
+	files, err := NewFiles(p, cfg.Downloads, reloader, nil, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 
 	return files

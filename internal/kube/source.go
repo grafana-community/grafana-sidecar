@@ -17,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/metadata/metadatainformer"
@@ -35,6 +36,7 @@ type Object struct {
 	Kind            config.Resource
 	Namespace       string
 	Name            string
+	UID             types.UID
 	ResourceVersion string
 	Created         time.Time
 	Annotations     map[string]string
@@ -333,6 +335,7 @@ func newObject(client *Client, kind config.Resource, o *metav1.PartialObjectMeta
 		Kind:            kind,
 		Namespace:       namespace,
 		Name:            name,
+		UID:             o.UID,
 		ResourceVersion: o.ResourceVersion,
 		Created:         o.CreationTimestamp.Time,
 		Annotations:     o.Annotations,

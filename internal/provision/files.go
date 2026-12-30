@@ -35,6 +35,7 @@ type Files struct {
 	target    *files.Target
 	client    *download.Client
 	grafana   Reloader
+	events    *kube.Events
 	logger    *slog.Logger
 
 	dashboards map[string]download.Request
@@ -46,7 +47,7 @@ type Files struct {
 // NewFiles creates a Files provisioner. Without a Reloader, Grafana is assumed
 // to start later and is never reloaded.
 func NewFiles(
-	cfg *config.Provisioner, downloads config.Downloads, grafana Reloader, logger *slog.Logger,
+	cfg *config.Provisioner, downloads config.Downloads, grafana Reloader, events *kube.Events, logger *slog.Logger,
 ) (*Files, error) {
 	mode, err := cfg.Mode()
 	if err != nil {
@@ -77,6 +78,7 @@ func NewFiles(
 		target:    target,
 		client:    download.New(downloads),
 		grafana:   grafana,
+		events:    events,
 		logger:    logger,
 
 		dashboards: dashboards,
@@ -156,6 +158,7 @@ func (f *Files) Stage(ctx context.Context, objects []kube.Object) error {
 			data, err := f.downloaded(&w, downloaded[w.download])
 			if err != nil {
 				errs = append(errs, fmt.Errorf("%s: %w", w.origin, err))
+				f.events.Failed(w.object, w.key, kube.ReasonDownloadFailed, err)
 			}
 
 			if data == nil {
@@ -176,6 +179,8 @@ func (f *Files) Stage(ctx context.Context, objects []kube.Object) error {
 
 	if err != nil {
 		errs = append(errs, err)
+
+		f.reportFiles(pathErr, wanted)
 	}
 
 	if len(errs) > 0 {
@@ -183,6 +188,16 @@ func (f *Files) Stage(ctx context.Context, objects []kube.Object) error {
 	}
 
 	return nil
+}
+
+func (f *Files) reportFiles(pathErr *files.PathError, wanted map[string]file) {
+	for _, err := range pathErr.Errs {
+		if fileErr, ok := errors.AsType[*files.FileError](err); ok {
+			// There is no object if a file could not be removed.
+			w := wanted[fileErr.Path]
+			f.events.Failed(w.object, w.key, kube.ReasonWriteFailed, err)
+		}
+	}
 }
 
 // downloaded returns the content of a file. There can be an error in addition,
@@ -210,6 +225,8 @@ func (f *Files) merge(provided []file) map[string]file {
 		if other, ok := wanted[w.path]; ok {
 			f.logger.Warn("The same file is provided more than once",
 				"path", w.path, "used", other.origin, "ignored", w.origin)
+			f.events.Failed(w.object, w.key, kube.ReasonDuplicate,
+				fmt.Errorf("ignored, because %s provides the same file %s", other.origin, w.path))
 
 			continue
 		}
@@ -240,6 +257,8 @@ func (f *Files) read(obj *kube.Object, content kube.Content) []file {
 
 			if strings.TrimSpace(w.request.URL) == "" {
 				f.logger.Error("Skipping key without a URL", "resource", obj.String(), "key", key)
+				f.events.Failed(obj, key, kube.ReasonInvalid, errors.New("the URL is missing"))
+
 				continue
 			}
 		}
@@ -256,12 +275,15 @@ func (f *Files) read(obj *kube.Object, content kube.Content) []file {
 		var err error
 		if w.path, err = f.target.Resolve(f.folder(obj), filename); err != nil {
 			f.logger.Error("Skipping key", "resource", obj.String(), "key", key, "error", err)
+			f.events.Failed(obj, key, kube.ReasonInvalid, err)
+
 			continue
 		}
 
 		if w.download == "" {
 			if data, err = w.convert(data); err != nil {
 				f.logger.Error("Keeping the last version of a broken file", "source", w.origin, "error", err)
+				f.events.Failed(obj, key, kube.ReasonInvalid, err)
 
 				w.broken = true
 			}

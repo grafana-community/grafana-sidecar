@@ -106,7 +106,7 @@ func newManifests(t *testing.T, existing ...runtime.Object) (*Manifests, *fake.F
 			repositories: "RepositoryList", connections: "ConnectionList",
 		}, existing...)
 
-	return NewManifests(&cfg.Provisioners[0], &fakeAPI{client: client}, slog.New(slog.DiscardHandler)), client
+	return NewManifests(&cfg.Provisioners[0], &fakeAPI{client: client}, nil, slog.New(slog.DiscardHandler)), client
 }
 
 func repository(name, title, token string) string {

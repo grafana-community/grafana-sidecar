@@ -56,6 +56,7 @@ grafana:
   timeout: 1m
 kubernetes:
   insecureSkipVerify: false
+  events: false                # See "Events".
 sync:
   debounce: 1s                 # Sync when no change arrived for this long,
   maxDelay: 10s                # but at the latest after this time.
@@ -438,6 +439,34 @@ The content of a key that ends in `.url` is a URL. The sidecar downloads it and 
 a download fails, the existing file or dashboard is kept. Basic authentication uses the user info of the URL, or else `URL_USERNAME`
 and `URL_PASSWORD` or the configured files. These credentials are sent to every URL found in a resource. The Grafana
 credentials are never sent.
+
+### Events
+
+ConfigMaps and Secrets have no status. With `kubernetes.events: true`, the sidecar creates a Kubernetes Event of the type
+`Warning` for a resource if something in it can't be used. There are no Events for successes.
+
+```console
+$ kubectl events --for configmap/my-dashboard
+LAST SEEN   TYPE      REASON    OBJECT                   MESSAGE
+5s          Warning   Invalid   ConfigMap/my-dashboard   Key dashboard.json: the title is missing
+```
+
+| Reason           | Meaning                                                                          |
+|------------------|----------------------------------------------------------------------------------|
+| `Invalid`        | The content can't be read, or its name, kind or folder is not allowed.           |
+| `Duplicate`      | It is ignored, because another resource provides the same file or object.        |
+| `DownloadFailed` | The URL in a `.url` key can't be downloaded.                                     |
+| `WriteFailed`    | The file can't be written.                                                       |
+| `ApplyFailed`    | Grafana rejected the dashboard or object.                                        |
+
+- The service account additionally needs `create` and `patch` for `events` in the namespaces of the resources. A
+  repeated failure only updates the count of the Event. Without the permission, only an error is logged.
+- `kubectl describe` shows the Events of ConfigMaps, but not those of Secrets. Use `kubectl events` for them.
+- More people can usually read Events than Secrets. Events of Secrets therefore only have the key and the kind of the
+  failure. The details are in the log.
+- If a reload fails, there is no Event, because Grafana doesn't tell which file is the reason.
+- Kubernetes deletes Events, after an hour by default. An Event also stays that long if the failure is fixed.
+- With `--once`, no Events are created.
 
 ## Running
 
