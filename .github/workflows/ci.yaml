@@ -1,64 +1,179 @@
 name: CI
 
 on:
+  workflow_dispatch:
   pull_request:
   push:
-    branches: [main]
-    tags: ["v*"]
+    tags:
+      - 'v*'
+    branches:
+      - main
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
+  build:
+    name: Build & Test
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: "1.27"
-      - run: go mod tidy -diff
-      - run: make test
-      - uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
-        with:
-          version: v2.14.0
+          persist-credentials: 'false'
 
-  e2e:
-    runs-on: ubuntu-latest
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: # zizmor: ignore[cache-poisoning] No release artifacts.
+          go-version: '1.27'
+
+      - name: go build
+        run: make build
+
+      - name: go test
+        run: go test ./... -shuffle=on -race -covermode=atomic -coverprofile=coverage.out -coverpkg=./...
+
+      - name: Coverage
+        run: go tool cover -func=coverage.out | tail -n 1 >> "$GITHUB_STEP_SUMMARY"
+
+  goreleaser:
+    name: Test goreleaser & e2e
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
+          persist-credentials: 'false'
           fetch-depth: 0
+
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: "1.27"
-          cache-dependency-path: "**/go.sum"
-      - run: go mod tidy -diff
-        working-directory: test/e2e
-      - uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
-        with:
-          version: v2.14.0
-          working-directory: test/e2e
+        with: # zizmor: ignore[cache-poisoning] No release artifacts.
+          go-version: '1.27'
+          cache-dependency-path: '**/go.sum'
+
       - uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           version: v2.20.6
           install-only: true
-      # Builds everything that a release has.
-      - run: make e2e GORELEASER_FLAGS=
 
-  release:
-    if: github.repository_owner == 'grafana-community' && startsWith(github.ref, 'refs/tags/v')
-    needs: [test, e2e]
-    runs-on: ubuntu-latest
+      # Builds everything that a release has, then tests the image.
+      - name: make e2e
+        run: make e2e GORELEASER_FLAGS=
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dists
+          path: dist/
+
+  lint:
+    name: lint
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        directory:
+          - .
+          - test/e2e
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: 'false'
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: # zizmor: ignore[cache-poisoning] No release artifacts.
+          go-version: '1.27'
+          cache-dependency-path: ${{ matrix.directory }}/go.sum
+
+      - run: go mod tidy -diff
+        working-directory: ${{ matrix.directory }}
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
+        with:
+          version: v2.14.0
+          working-directory: ${{ matrix.directory }}
+
+  super-lint:
+    name: super-lint
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: 'false'
+          fetch-depth: 0
+
+      - name: Lint Code Base
+        uses: super-linter/super-linter/slim@2da136927bd4a73596db63044b504547c62cb854 # v9.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MULTI_STATUS: false
+          LINTER_RULES_PATH: .
+          ENABLE_GITHUB_ACTIONS_STEP_SUMMARY: true
+          ENABLE_GITHUB_PULL_REQUEST_SUMMARY_COMMENT: false
+          SAVE_SUPER_LINTER_SUMMARY: true
+          VALIDATE_ALL_CODEBASE: true
+          VALIDATE_BASH: true
+          VALIDATE_BASH_EXEC: true
+          VALIDATE_EDITORCONFIG: true
+          VALIDATE_ENV: true
+          VALIDATE_GIT_MERGE_CONFLICT_MARKERS: true
+          VALIDATE_GITHUB_ACTIONS: true
+          VALIDATE_GITHUB_ACTIONS_ZIZMOR: true
+          VALIDATE_GO_RELEASER: true
+          VALIDATE_HTML: true
+          VALIDATE_JSON: true
+          VALIDATE_NATURAL_LANGUAGE: true
+          # VALIDATE_MARKDOWN: false
+          VALIDATE_SHELL_SHFMT: true
+          VALIDATE_SPELL_CODESPELL: true
+          VALIDATE_XML: true
+          VALIDATE_YAML: true
+
+  # The merge rules require only this job. It is skipped, which counts as
+  # passed, unless one of the others fails or is cancelled.
+  fail:
+    name: fail
+    if: ${{ cancelled() || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'failure') }}
+    needs:
+      - build
+      - goreleaser
+      - lint
+      - super-lint
+    runs-on: ubuntu-26.04
+    permissions: {}
+    steps:
+      - name: verify checks passed
+        run: |
+          echo "Some checks have failed!"
+          exit 1
+
+  publish:
+    name: Publish package
+    environment: Publish
+    # Tags created by the Create Tag workflow start CI by workflow_dispatch.
+    if: >-
+      github.repository_owner == 'grafana-community'
+      && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      && startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - build
+      - lint
+      - goreleaser
+      - super-lint
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
       packages: write
@@ -67,20 +182,28 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
+          persist-credentials: 'false'
           fetch-depth: 0
+
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27"
+          go-version: '1.27'
+          # This job builds the release, so it does not use the Go cache, which other
+          # jobs and workflow runs write.
           cache: false
+
       - uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
+
       - id: goreleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
@@ -89,10 +212,12 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
+
       - name: Publish the draft release
         run: gh release edit "$GITHUB_REF_NAME" --draft=false
         env:
           GH_TOKEN: ${{ github.token }}
+
       - name: Find the digest of the image
         id: image
         run: |
@@ -100,9 +225,7 @@ jobs:
           echo "name=$(jq -r '[.[]|select(.type=="Docker Image")][0].name|split(":")[0]' <<<"$ARTIFACTS")" >> "$GITHUB_OUTPUT"
         env:
           ARTIFACTS: ${{ steps.goreleaser.outputs.artifacts }}
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-checksums: ./dist/checksums.txt
+
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ steps.image.outputs.name }}

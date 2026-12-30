@@ -357,7 +357,7 @@ Give the sidecar the same variables as Grafana. There are three ways to set them
 - Mount the Secret into both containers, but not with `subPath`, because Kubernetes doesn't update such files.
 - The password can contain `${<name>}` and `$__env{<name>}`, which Grafana replaces with an environment variable. The
   sidecar needs this variable, too. If it is missing, the password is not changed.
-- The sidecar first tries to log in with the password, and changes it only if that fails. A change logs the user out
+- The sidecar first tries to log in with the password, and changes it only if that fails. Changing it logs the user out
   everywhere.
 - It does so when it starts, when a file changes and when Grafana is back after an outage. A password that was changed in
   the UI stays until then.
@@ -456,7 +456,7 @@ allow_assign_grafana_admin = true
 This is about ConfigMaps and Secrets. For dashboards in the configuration, see
 [above](#dashboards-from-grafanacom-and-other-urls).
 
-The content of a key that ends in `.url` is a URL. The sidecar downloads it and drops the suffix from the file name. If
+The content of a key that ends in `.url` is a URL. The sidecar downloads it and drops the suffix from the filename. If
 a download fails, the existing file or dashboard is kept. Basic authentication uses the user info of the URL, or else `URL_USERNAME`
 and `URL_PASSWORD` or the configured files. These credentials are sent to every URL found in a resource. The Grafana
 credentials are never sent.
