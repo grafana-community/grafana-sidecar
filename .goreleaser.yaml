@@ -16,6 +16,9 @@ builds:
     goarch:
       - amd64
       - arm64
+      - arm
+    goarm:
+      - '7'
     mod_timestamp: '{{ .CommitTimestamp }}'
     env:
       - CGO_ENABLED=0
@@ -55,6 +58,7 @@ dockers_v2:
     platforms:
       - linux/amd64
       - linux/arm64
+      - linux/arm/v7
 
 docker_signs:
   - artifacts: '' # Those of dockers_v2.
