@@ -29,7 +29,7 @@ builds:
 
 archives:
   - id: grafana-sidecar
-    formats: ['tar.xz']
+    formats: ['tar.zst']
     files:
       - LICENSE
       - README.md
