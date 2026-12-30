@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,6 +38,8 @@ const (
 	TypeManifests Type = "manifests"
 	// TypeRepositories is TypeManifests preset for Git Sync.
 	TypeRepositories Type = "repositories"
+	// TypeAdminPassword sets the password of the Grafana admin.
+	TypeAdminPassword Type = "admin-password"
 )
 
 // Kinds of Grafana's Git Sync.
@@ -68,9 +71,10 @@ var alertingResources = []GroupKind{
 }
 
 // typeOrder is the order in which provisioners are handled. It follows Grafana,
-// which provisions data sources first and dashboards last at startup.
+// which provisions data sources first and dashboards last at startup. A new
+// password should not have to wait for any of them.
 var typeOrder = []Type{
-	TypeDatasources, TypePlugins, TypeAccessControl, TypeAlerting, TypeDashboards,
+	TypeAdminPassword, TypeDatasources, TypePlugins, TypeAccessControl, TypeAlerting, TypeDashboards,
 	TypeManifests, TypeRepositories,
 }
 
@@ -122,8 +126,8 @@ const (
 	ResourceConfigMap Resource = "configmap"
 	ResourceSecret    Resource = "secret"
 	ResourceBoth      Resource = "both"
-	// ResourceNone is for provisioners that only download dashboards. They
-	// don't need access to the Kubernetes API.
+	// ResourceNone is for provisioners that only download dashboards, and for
+	// TypeAdminPassword. They don't need access to the Kubernetes API.
 	ResourceNone Resource = "none"
 )
 
@@ -366,6 +370,12 @@ func (c *Config) setDefaults(podNamespace string) {
 
 func (p *Provisioner) setDefaults(podNamespace string) {
 	setDefault(&p.Name, string(p.Type))
+
+	if p.Type == TypeAdminPassword {
+		setDefault(&p.Resource, ResourceNone)
+		return
+	}
+
 	setDefault(&p.Method, MethodWatch)
 	setDefault(&p.PollInterval.Duration, time.Minute)
 
@@ -502,6 +512,15 @@ func (p *Provisioner) validate() []error {
 		errs = append(errs, fmt.Errorf("invalid name: %s", strings.Join(msgs, ", ")))
 	}
 
+	if p.Type == TypeAdminPassword {
+		// It has the same settings as Grafana, which are environment variables.
+		if !reflect.DeepEqual(*p, Provisioner{Name: p.Name, Type: p.Type, Resource: ResourceNone}) {
+			errs = append(errs, fmt.Errorf("type %s has no settings except name", p.Type))
+		}
+
+		return errs
+	}
+
 	if _, err := labels.Parse(p.LabelSelector); err != nil {
 		errs = append(errs, fmt.Errorf("invalid labelSelector: %w", err))
 	}
@@ -522,23 +541,7 @@ func (p *Provisioner) validate() []error {
 		errs = append(errs, errors.New("pollInterval must be at least 1s"))
 	}
 
-	if len(p.Namespaces) == 0 && p.Resource != ResourceNone {
-		errs = append(errs, errors.New("namespaces is empty and the namespace of the pod is unknown"))
-	}
-
-	if slices.Contains(p.Namespaces, "") {
-		errs = append(errs, errors.New("namespaces must not contain an empty name"))
-	}
-
-	if slices.Contains(p.Namespaces, AllNamespaces) && len(p.Namespaces) > 1 {
-		errs = append(errs, fmt.Errorf("namespaces must not combine %s with other namespaces", AllNamespaces))
-	}
-
-	for _, name := range p.Names {
-		if _, err := ParseName(name); err != nil {
-			errs = append(errs, err)
-		}
-	}
+	errs = append(errs, p.validateSelection()...)
 
 	if (p.Type == TypeDashboards || p.Type == TypeAlerting) != (p.Target != "") || (p.Target != "" && p.Target != TargetAPI && p.Target != TargetFiles) {
 		errs = append(errs, fmt.Errorf("target %q is not supported for type %s", p.Target, p.Type))
@@ -559,6 +562,31 @@ func (p *Provisioner) validate() []error {
 	}
 
 	return append(errs, p.validateManifests()...)
+}
+
+// validateSelection checks which namespaces and names are read.
+func (p *Provisioner) validateSelection() []error {
+	var errs []error
+
+	if len(p.Namespaces) == 0 && p.Resource != ResourceNone {
+		errs = append(errs, errors.New("namespaces is empty and the namespace of the pod is unknown"))
+	}
+
+	if slices.Contains(p.Namespaces, "") {
+		errs = append(errs, errors.New("namespaces must not contain an empty name"))
+	}
+
+	if slices.Contains(p.Namespaces, AllNamespaces) && len(p.Namespaces) > 1 {
+		errs = append(errs, fmt.Errorf("namespaces must not combine %s with other namespaces", AllNamespaces))
+	}
+
+	for _, name := range p.Names {
+		if _, err := ParseName(name); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	return errs
 }
 
 func (p *Provisioner) validateFiles() []error {

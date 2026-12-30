@@ -38,6 +38,10 @@ const (
 
 	provisioningPath = "/etc/grafana/provisioning"
 	dashboardsPath   = "/tmp/dashboards"
+
+	// Grafana reads the password from the file, and so does the sidecar.
+	adminPasswordPath = "/admin-password"
+	adminPassword     = "$__file{" + adminPasswordPath + "}"
 )
 
 //go:embed testdata
@@ -215,9 +219,9 @@ func startPod(t *testing.T) *pod {
 	sidecar := func(opts ...testcontainers.ContainerCustomizer) testcontainers.Container {
 		return run(t, image(), append([]testcontainers.ContainerCustomizer{
 			volumes, inPod(false),
-			testcontainers.WithEnv(map[string]string{"KUBECONFIG": "/kube/kubeconfig", "POD_NAMESPACE": namespace}),
+			testcontainers.WithEnv(map[string]string{"KUBECONFIG": "/kube/kubeconfig", "POD_NAMESPACE": namespace, "GF_SECURITY_ADMIN_PASSWORD": adminPassword}),
 			kubeFiles(files, "kubeconfig", "token"),
-			testcontainers.WithFiles(file("/config.yaml", readFile(t, "config.yaml"))),
+			testcontainers.WithFiles(file("/config.yaml", readFile(t, "config.yaml")), file(adminPasswordPath, "secret\n")),
 			testcontainers.WithCmd("--config.file=/config.yaml", "--log.format=logfmt"),
 		}, opts...)...)
 	}
@@ -242,8 +246,9 @@ func startPod(t *testing.T) *pod {
 
 	grafana := run(t, grafanaImage, volumes, inPod(false),
 		kubeFiles(files, "api-token", "ca.crt"),
+		testcontainers.WithFiles(file(adminPasswordPath, "secret\n")),
 		testcontainers.WithEnv(map[string]string{
-			"GF_SECURITY_ADMIN_PASSWORD":             "secret",
+			"GF_SECURITY_ADMIN_PASSWORD":             adminPassword,
 			"GF_AUTH_JWT_ENABLED":                    "true",
 			"GF_AUTH_JWT_HEADER_NAME":                "X-JWT-Assertion",
 			"GF_AUTH_JWT_USERNAME_CLAIM":             "sub",

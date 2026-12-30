@@ -225,6 +225,25 @@ func TestSidecar(t *testing.T) {
 		p.eventuallyGone(t, folders+"e2e")
 	})
 
+	t.Run("admin password", func(t *testing.T) {
+		// The password was right so far. Only the metrics are polled, because
+		// Grafana locks the user after a few wrong passwords.
+		p.eventuallyReloads(t, "admin-password", 0)
+
+		login := func(password string) int {
+			status, _ := request(t, http.MethodPost, p.grafanaURL+"/login", fmt.Sprintf(`{"user": "admin", "password": %q}`, password))
+			return status
+		}
+
+		for i, password := range []string{"changed", "secret"} {
+			require.NoError(t, p.sidecar.CopyToContainer(t.Context(), []byte(password+"\n"), adminPasswordPath, 0o644))
+			p.eventuallyReloads(t, "admin-password", i+1)
+			require.Equal(t, http.StatusOK, login(password))
+		}
+
+		require.Equal(t, http.StatusUnauthorized, login("changed"))
+	})
+
 	t.Run("Git Sync", func(t *testing.T) {
 		p.eventually(t, gitSync+"connections/e2e")
 		p.eventually(t, gitSync+"repositories/e2e")
