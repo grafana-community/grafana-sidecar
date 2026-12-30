@@ -23,7 +23,7 @@ Vulnerabilities in Grafana and other products of Grafana Labs are **not** handle
 
 Report those to Grafana Labs as described in their [security policy](https://github.com/grafana/.github/blob/main/SECURITY.md).
 
-Vulnerabilities in the Grafana Helm chart belong to the [Helm charts repository](https://github.com/grafana-community/helm-charts/blob/main/SECURITY.md), and those in third-party dependencies to their upstream projects.
+Report vulnerabilities in third-party dependencies to their upstream projects.
 
 If the sidecar uses a dependency or base image with a known vulnerability that is already fixed in a newer release, you don't need a private report.
 Open a regular issue or pull request to update the version instead.
