@@ -118,6 +118,8 @@ func startCluster(t *testing.T, nw *testcontainers.DockerNetwork) (kubernetes.In
 		network.WithNetwork([]string{"k3s"}, nw),
 		testcontainers.WithCmdArgs("--disable-agent", "--disable=coredns,local-storage,metrics-server,servicelb",
 			"--tls-san=k3s"),
+		// k3s serves this folder to everybody.
+		testcontainers.WithFiles(file("/var/lib/rancher/k3s/server/static/e2e/download.json", readFile(t, "download.json"))),
 		testcontainers.WithWaitStrategy(
 			wait.ForExec([]string{"kubectl", "get", "serviceaccount", "default"}).WithStartupTimeout(2*time.Minute)),
 	)

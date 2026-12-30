@@ -5,6 +5,14 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 )
 
+const (
+	managerKindAnnotation = grafanaPrefix + "managedBy"
+	managerIDAnnotation   = grafanaPrefix + "managerId"
+	// managerKind is the closest of the fixed set of managers that Grafana
+	// knows. It rejects changes in the UI if an object has a manager.
+	managerKind = "kubectl"
+)
+
 // selector returns the labels of the objects that belong to the provisioner.
 func (m *Manifests) selector() labels.Selector {
 	return labels.SelectorFromSet(labels.Set{managedByLabel: managedByValue, provisionerLabel: m.cfg.Name})

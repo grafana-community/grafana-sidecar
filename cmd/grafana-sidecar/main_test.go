@@ -96,9 +96,8 @@ func setup(t *testing.T, grafanaURL string) (c *cluster, folder, configFile stri
 grafana: {url: %q}
 sync: {debounce: 10ms}
 provisioners:
-  - {type: dashboards, folder: %q, labelSelector: files, resource: configmap, method: poll, pollInterval: 1s}
-  - {type: manifests, name: api, labelSelector: api, resource: configmap, method: poll, pollInterval: 1s,
-     resources: [{group: folder.grafana.app, kind: Folder}]}
+  - {type: dashboards, target: files, folder: %q, labelSelector: files, resource: configmap, method: poll, pollInterval: 1s}
+  - {type: dashboards, name: api, labelSelector: api, resource: configmap, method: poll, pollInterval: 1s}
   - {type: repositories, method: poll, pollInterval: 1s}
 `, grafanaURL, folder), 0o600))
 
@@ -180,7 +179,7 @@ func TestHandover(t *testing.T) {
 
 	c, folder, configFile := setup(t, grafana.URL)
 	c.set("files", "1")
-	c.set("api", `{apiVersion: folder.grafana.app/v1, kind: Folder, metadata: {name: a}}`)
+	c.set("api", `{"title": "API"}`)
 
 	var out bytes.Buffer
 
@@ -191,7 +190,7 @@ func TestHandover(t *testing.T) {
 
 	stop := start(t, configFile)
 
-	require.Eventually(t, func() bool { return count("/apis/folder.grafana.app/v1") > 0 }, 10*time.Second, 10*time.Millisecond,
+	require.Eventually(t, func() bool { return count("/apis/dashboard.grafana.app/v1") > 0 }, 10*time.Second, 10*time.Millisecond,
 		"the normal container does what the init container skipped")
 	assert.Zero(t, count(reload), "nothing has changed")
 

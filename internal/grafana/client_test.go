@@ -272,3 +272,17 @@ func TestDiscoveryErrors(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, name)
 }
+
+func TestMinRefreshInterval(t *testing.T) {
+	t.Parallel()
+
+	client := newClient(t, serve(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/api/frontend/settings", r.URL.Path)
+
+		_, _ = w.Write([]byte(`{"minRefreshInterval": "10s", "other": 1}`))
+	}), nil)
+
+	interval, err := client.MinRefreshInterval(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, "10s", interval)
+}

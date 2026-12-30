@@ -1,0 +1,24 @@
+{
+  "apiVersion": "dashboard.grafana.app/v2",
+  "kind": "Dashboard",
+  "metadata": {"name": "v2"},
+  "spec": {
+    "title": "V2",
+    "annotations": [],
+    "cursorSync": "Off",
+    "elements": {},
+    "layout": {"kind": "GridLayout", "spec": {"items": []}},
+    "links": [],
+    "preload": false,
+    "tags": [],
+    "timeSettings": {
+      "autoRefresh": "",
+      "autoRefreshIntervals": [],
+      "fiscalYearStartMonth": 0,
+      "from": "now-1h",
+      "hideTimepicker": false,
+      "to": "now"
+    },
+    "variables": []
+  }
+}

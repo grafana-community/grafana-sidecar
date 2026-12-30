@@ -1,11 +1,11 @@
 package provision
 
 import (
-	"bytes"
-	"compress/gzip"
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -30,7 +30,7 @@ func (f *fakeReloader) Reload(_ context.Context, path string) error {
 func newFiles(t *testing.T, dir string, reloader Reloader, change func(*config.Provisioner)) *Files {
 	t.Helper()
 
-	cfg, err := config.Parse([]byte("provisioners: [{type: dashboards, folder: "+dir+"}]"), "default")
+	cfg, err := config.Parse([]byte("provisioners: [{type: dashboards, target: files, folder: "+dir+"}]"), "default")
 	require.NoError(t, err)
 
 	p := &cfg.Provisioners[0]
@@ -38,7 +38,7 @@ func newFiles(t *testing.T, dir string, reloader Reloader, change func(*config.P
 		change(p)
 	}
 
-	files, err := NewFiles(p, reloader, slog.New(slog.DiscardHandler))
+	files, err := NewFiles(p, cfg.Downloads, reloader, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 
 	return files
@@ -185,17 +185,44 @@ func TestFilesNames(t *testing.T) {
 	assertFile(t, "1", dir, "ns", "Team", "namespace_ns.configmap_cm.a.json")
 }
 
-func gzipped(t *testing.T, content string) []byte {
-	t.Helper()
+func TestFilesDownload(t *testing.T) {
+	t.Parallel()
 
-	var out bytes.Buffer
+	status := http.StatusOK
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, password, _ := r.BasicAuth()
 
-	writer := gzip.NewWriter(&out)
-	_, err := writer.Write([]byte(content))
-	require.NoError(t, err)
-	require.NoError(t, writer.Close())
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(user + password))
+	}))
+	t.Cleanup(server.Close)
 
-	return out.Bytes()
+	dir := t.TempDir()
+	url := "http://user:secret@" + server.Listener.Addr().String() + "\n"
+	objects := []kube.Object{
+		object("a", map[string]string{"a.json.url": url, "b.json": "b"}),
+		object("b", map[string]string{"empty.url": " "}),
+	}
+
+	files := newFiles(t, dir, &fakeReloader{}, nil)
+	require.NoError(t, files.Stage(t.Context(), objects))
+	assertFile(t, "usersecret", dir, "a.json")
+	assert.Positive(t, files.Resync())
+	assert.True(t, publish(t, files))
+
+	// A restart loses the cache, but a failed download must not lose the file.
+	status = http.StatusInternalServerError
+	files = newFiles(t, dir, &fakeReloader{}, nil)
+
+	err := files.Stage(t.Context(), objects)
+
+	var partial *PartialError
+
+	require.ErrorAs(t, err, &partial)
+	require.ErrorContains(t, err, "500")
+	assert.NotContains(t, err.Error(), "secret")
+	assertFile(t, "usersecret", dir, "a.json")
+	assert.False(t, publish(t, files))
 }
 
 func TestFilesGzip(t *testing.T) {

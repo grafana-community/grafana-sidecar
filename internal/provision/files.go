@@ -13,13 +13,14 @@ import (
 	"time"
 
 	"github.com/grafana-community/grafana-sidecar/internal/config"
+	"github.com/grafana-community/grafana-sidecar/internal/download"
 	"github.com/grafana-community/grafana-sidecar/internal/files"
 	"github.com/grafana-community/grafana-sidecar/internal/kube"
 )
 
 const (
-	dashboardExt = ".json"
-	gzipSuffix   = ".gz"
+	urlSuffix  = ".url"
+	gzipSuffix = ".gz"
 )
 
 // Reloader makes Grafana read provisioning files again.
@@ -29,18 +30,24 @@ type Reloader interface {
 
 // Files writes the content of resources to a folder and reloads Grafana.
 type Files struct {
-	cfg     *config.Provisioner
-	target  *files.Target
-	grafana Reloader
-	logger  *slog.Logger
+	cfg       *config.Provisioner
+	downloads config.Downloads
+	target    *files.Target
+	client    *download.Client
+	grafana   Reloader
+	logger    *slog.Logger
 
+	dashboards map[string]download.Request
 	objects    objectCache[[]file]
+	refresh    bool
 	skipReload bool
 }
 
 // NewFiles creates a Files provisioner. Without a Reloader, Grafana is assumed
 // to start later and is never reloaded.
-func NewFiles(cfg *config.Provisioner, grafana Reloader, logger *slog.Logger) (*Files, error) {
+func NewFiles(
+	cfg *config.Provisioner, downloads config.Downloads, grafana Reloader, logger *slog.Logger,
+) (*Files, error) {
 	mode, err := cfg.Mode()
 	if err != nil {
 		return nil, err
@@ -51,12 +58,28 @@ func NewFiles(cfg *config.Provisioner, grafana Reloader, logger *slog.Logger) (*
 		return nil, err
 	}
 
-	return &Files{
-		cfg:     cfg,
-		target:  target,
-		grafana: grafana,
-		logger:  logger,
+	dashboards := make(map[string]download.Request, len(cfg.Dashboards))
 
+	for i := range cfg.Dashboards {
+		d := &cfg.Dashboards[i]
+
+		path, err := target.Resolve(filepath.Dir(d.Path), filepath.Base(d.Path))
+		if err != nil {
+			return nil, fmt.Errorf("dashboard %s: %w", d.Path, err)
+		}
+
+		dashboards[path] = dashboardRequest(d)
+	}
+
+	return &Files{
+		cfg:       cfg,
+		downloads: downloads,
+		target:    target,
+		client:    download.New(downloads),
+		grafana:   grafana,
+		logger:    logger,
+
+		dashboards: dashboards,
 		// If there is a state already, Grafana may have started with it, so
 		// changes since then need a reload even if this is the first sync.
 		skipReload: grafana == nil || !*cfg.Reload.Enabled || (!*cfg.Reload.Initial && target.Fresh()),
@@ -66,9 +89,11 @@ func NewFiles(cfg *config.Provisioner, grafana Reloader, logger *slog.Logger) (*
 type file struct {
 	path string
 	sum  [sha256.Size]byte
-	// object and key provide the content.
-	object *kube.Object
-	key    string
+	// Either object and key provide the content, or a download.
+	object   *kube.Object
+	key      string
+	download string
+	request  download.Request
 	// compressed is set if the content is gzipped, but the file isn't.
 	compressed bool
 	// broken is set if the content can't be decompressed.
@@ -95,24 +120,51 @@ func (f *Files) Stage(ctx context.Context, objects []kube.Object) error {
 
 	wanted := f.merge(slices.Concat(provided...))
 
+	requests := map[string]download.Request{}
+	f.refresh = false
+
+	for _, w := range wanted {
+		if w.download != "" {
+			requests[w.download] = w.request
+			f.refresh = f.refresh || !w.request.Immutable
+		}
+	}
+
+	downloaded := f.client.FetchAll(ctx, requests)
+
 	desired, keep := make(map[string]files.File, len(wanted)), map[string]bool{}
 
-	var reader objectReader
+	var (
+		errs   []error
+		reader objectReader
+	)
 
 	for path, w := range wanted {
-		if w.broken {
+		switch {
+		case w.broken:
 			keep[path] = true
-			continue
-		}
+		case w.download == "":
+			desired[path] = files.File{Sum: w.sum, Read: func() ([]byte, error) {
+				data, err := reader.read(ctx, w.object, w.key)
+				if err != nil {
+					return nil, err
+				}
 
-		desired[path] = files.File{Sum: w.sum, Read: func() ([]byte, error) {
-			data, err := reader.read(ctx, w.object, w.key)
+				return w.convert(data)
+			}}
+		default:
+			data, err := f.downloaded(&w, downloaded[w.download])
 			if err != nil {
-				return nil, err
+				errs = append(errs, fmt.Errorf("%s: %w", w.origin, err))
 			}
 
-			return w.convert(data)
-		}}
+			if data == nil {
+				// Keep what an earlier run of the sidecar downloaded.
+				keep[path] = true
+			} else {
+				desired[path] = files.Data(data)
+			}
+		}
 	}
 
 	err = f.target.Apply(desired, keep)
@@ -123,15 +175,36 @@ func (f *Files) Stage(ctx context.Context, objects []kube.Object) error {
 	}
 
 	if err != nil {
-		return &PartialError{Err: err}
+		errs = append(errs, err)
+	}
+
+	if len(errs) > 0 {
+		return &PartialError{Err: errors.Join(errs...)}
 	}
 
 	return nil
 }
 
-// merge decides which file is used for every path: that of the oldest object.
+// downloaded returns the content of a file. There can be an error in addition,
+// if an earlier download succeeded.
+func (f *Files) downloaded(w *file, result download.Result) ([]byte, error) {
+	if result.Data == nil {
+		return nil, result.Err
+	}
+
+	data, err := w.convert(result.Data)
+
+	return data, errors.Join(result.Err, err)
+}
+
+// merge decides which file is used for every path: a dashboard of the
+// configuration or else that of the oldest object.
 func (f *Files) merge(provided []file) map[string]file {
-	wanted := make(map[string]file, len(provided))
+	wanted := make(map[string]file, len(f.dashboards)+len(provided))
+
+	for path, req := range f.dashboards {
+		wanted[path] = file{path: path, download: "dashboard " + path, request: req, origin: "dashboard " + path}
+	}
 
 	for _, w := range provided {
 		if other, ok := wanted[w.path]; ok {
@@ -161,6 +234,16 @@ func (f *Files) read(obj *kube.Object, content kube.Content) []file {
 		data, _ := content.Bytes(key) //nolint:errcheck // The key exists.
 		filename := key
 
+		if name, ok := strings.CutSuffix(key, urlSuffix); ok && *f.downloads.Enabled {
+			w.request.URL, filename = string(data), name
+			w.download = "url " + w.request.URL
+
+			if strings.TrimSpace(w.request.URL) == "" {
+				f.logger.Error("Skipping key without a URL", "resource", obj.String(), "key", key)
+				continue
+			}
+		}
+
 		// Grafana only reads plain files.
 		if name, ok := strings.CutSuffix(filename, gzipSuffix); ok && filepath.Ext(name) == dashboardExt {
 			filename, w.compressed = name, true
@@ -176,13 +259,15 @@ func (f *Files) read(obj *kube.Object, content kube.Content) []file {
 			continue
 		}
 
-		if data, err = w.convert(data); err != nil {
-			f.logger.Error("Keeping the last version of a broken file", "source", w.origin, "error", err)
+		if w.download == "" {
+			if data, err = w.convert(data); err != nil {
+				f.logger.Error("Keeping the last version of a broken file", "source", w.origin, "error", err)
 
-			w.broken = true
+				w.broken = true
+			}
+
+			w.sum = sha256.Sum256(data)
 		}
-
-		w.sum = sha256.Sum256(data)
 
 		result = append(result, w)
 	}
@@ -223,8 +308,14 @@ func (f *Files) Publish(ctx context.Context) (bool, error) {
 	return reload, nil
 }
 
-// Resync returns 0, because files only change together with a resource.
-func (f *Files) Resync() time.Duration { return 0 }
+// Resync returns how often Stage and Publish should run without a change.
+func (f *Files) Resync() time.Duration {
+	if !f.refresh {
+		return 0
+	}
+
+	return f.downloads.RefreshInterval.Duration
+}
 
 // PartialError means that some resources could not be used, but the others were.
 type PartialError struct{ Err error }
