@@ -1,0 +1,46 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "github>jkroepke/renovate-config"
+  ],
+  "semanticCommits": "enabled",
+  "packageRules": [
+    {
+      "groupName": "All go dependencies",
+      "matchManagers": [
+        "gomod"
+      ],
+      "matchDatasources": [
+        "go"
+      ],
+      "matchPackageNames": [
+        "*"
+      ]
+    },
+    {
+      "description": "Updates of test dependencies must not create a release",
+      "groupName": "Go test dependencies",
+      "matchManagers": [
+        "gomod"
+      ],
+      "matchPackageNames": [
+        "github.com/stretchr/testify"
+      ],
+      "semanticCommitType": "chore"
+    },
+    {
+      "description": "The end-to-end tests have their own module",
+      "groupName": "Go test dependencies",
+      "matchManagers": [
+        "gomod"
+      ],
+      "matchDatasources": [
+        "go"
+      ],
+      "matchFileNames": [
+        "test/e2e/**"
+      ],
+      "semanticCommitType": "chore"
+    }
+  ]
+}

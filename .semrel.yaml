@@ -1,0 +1,16 @@
+# yaml-language-server: $schema=https://registry.semrel.io/schemas/core/v1.json
+
+# semrel only creates the tags. GoReleaser builds and publishes the releases.
+schemaVersion: 1
+branches:
+  - name: main
+tagPrefix: v
+commit_changelog: false
+# Breaking changes stay below 1.0.0. Remove this for the release of 1.0.0.
+version_ceiling: 1.0.0
+ceiling_strategy: clamp
+rules:
+  - type: feat
+    bump: minor
+  - type: fix
+    bump: patch
