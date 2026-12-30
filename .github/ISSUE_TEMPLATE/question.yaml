@@ -1,0 +1,62 @@
+name: ❓ Question
+description: Something is not clear.
+labels:
+  - question
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before you submit this issue, please make sure you have read the documentation and searched for similar issues.
+        If you have done that, please fill out the template below.
+
+  - type: textarea
+    attributes:
+      label: Problem Statement
+      description: Without specifying a solution, describe what the project is missing today.
+      placeholder: |
+        The rotating project logo has a fixed size and color.
+        There is no way to make it larger and more shiny.
+    validations:
+      required: false
+
+  - type: textarea
+    attributes:
+      label: grafana-sidecar logs
+      description: |
+        Log of the sidecar. Output of `kubectl logs <pod> -c <sidecar container>`. Remove credentials before you post it.
+        ⚠️ Without logs, we are unable to assist. ⚠️
+      render: shell
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: Please note that grafana-sidecar requires Grafana 13.4 or later.
+
+  - type: textarea
+    attributes:
+      label: Environment
+      description: |
+        examples:
+        - **grafana-sidecar Version**: 1.0.0
+        - **Grafana Version**: 13.4.1
+        - **Kubernetes Version**: 1.35
+        - **Helm Chart Version**: 11.0.0, or none
+      value: |
+        - grafana-sidecar Version:
+        - Grafana Version:
+        - Kubernetes Version:
+        - Helm Chart Version:
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: documentation
+    attributes:
+      label: Preflight Checklist
+      options:
+        - required: true
+          #language=markdown
+          label: |
+            I could not find a solution in the [documentation](https://github.com/grafana-community/grafana-sidecar/blob/main/README.md)
+            or the existing issues.

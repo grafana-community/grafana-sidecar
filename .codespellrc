@@ -1,0 +1,4 @@
+[codespell]
+skip = */.gitignores,*/package-lock.json,*/go.mod,*/go.sum,*.log,.git,*.json
+# Names in the Go code, and a deliberate mistake in a test.
+ignore-words-list = lable,publisherr,retryin,uptodate
