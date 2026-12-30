@@ -197,6 +197,7 @@ jobs:
         id: semrel
         uses: SemRels/semrel@b7b407d697afdfe21b323d445c61456d88d0dd88 # v0.32.1
         env:
+          SEMREL_PLUGIN_COMMENT_ON_PRS: 'false'
           GIT_COMMITTER_NAME: github-actions[bot]
           GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
 
