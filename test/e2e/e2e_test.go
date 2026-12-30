@@ -1,8 +1,14 @@
 package e2e
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/pem"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,6 +22,9 @@ import (
 const (
 	timeout = time.Minute
 	tick    = 250 * time.Millisecond
+
+	folders = "/apis/folder.grafana.app/v1/namespaces/default/folders/"
+	gitSync = "/apis/provisioning.grafana.app/v0alpha1/namespaces/default/"
 )
 
 func configMap(name, label, key, content string) *corev1.ConfigMap {
@@ -43,6 +52,11 @@ func createConfigMap(t *testing.T, client kubernetes.Interface, cm *corev1.Confi
 	require.NoError(t, err)
 }
 
+func (p *pod) deleteConfigMap(t *testing.T, name string) {
+	t.Helper()
+	require.NoError(t, p.client.CoreV1().ConfigMaps(namespace).Delete(t.Context(), name, metav1.DeleteOptions{}))
+}
+
 // createObjects creates everything that exists before the sidecar starts.
 func createObjects(t *testing.T, client kubernetes.Interface) {
 	t.Helper()
@@ -50,12 +64,22 @@ func createObjects(t *testing.T, client kubernetes.Interface) {
 	for _, cm := range []*corev1.ConfigMap{
 		configMap("file", "grafana_dashboard_file", "file.json", dashboard("file")),
 		configMap("contact-point", "grafana_alert", "contact-point.yaml", readFile(t, "contact-point.yaml")),
+		configMap("folder", "grafana_manifest", "folder.yaml",
+			"{apiVersion: folder.grafana.app/v1, kind: Folder, metadata: {name: e2e}, spec: {title: E2E}}"),
 	} {
 		createConfigMap(t, client, cm)
 	}
 
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	privateKey := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(
+		&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
+
 	for _, s := range []*corev1.Secret{
 		secret("datasource", "grafana_datasource", "datasource.yaml", readFile(t, "datasource.yaml")),
+		secret("git-sync", "grafana_repository", "git-sync.yaml",
+			strings.ReplaceAll(readFile(t, "git-sync.yaml"), "PRIVATE_KEY", privateKey)),
 	} {
 		_, err := client.CoreV1().Secrets(namespace).Create(t.Context(), s, metav1.CreateOptions{})
 		require.NoError(t, err)
@@ -72,6 +96,14 @@ func (p *pod) eventually(t *testing.T, path string, want ...string) {
 				assert.Contains(c, body, s)
 			}
 		}
+	}, timeout, tick, path)
+}
+
+func (p *pod) eventuallyGone(t *testing.T, path string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		status, _ := p.grafana(t, path)
+		return status == http.StatusNotFound
 	}, timeout, tick, path)
 }
 
@@ -112,5 +144,29 @@ func TestSidecar(t *testing.T) {
 		p.eventually(t, "/api/dashboards/uid/burst-29")
 		time.Sleep(2 * time.Second)
 		p.eventuallyReloads(t, "dashboard-files", 2)
+	})
+
+	t.Run("manifests", func(t *testing.T) {
+		p.eventually(t, folders+"e2e")
+		p.deleteConfigMap(t, "folder")
+		p.eventuallyGone(t, folders+"e2e")
+	})
+
+	t.Run("Git Sync", func(t *testing.T) {
+		p.eventually(t, gitSync+"connections/e2e")
+		p.eventually(t, gitSync+"repositories/e2e")
+
+		// Somebody creates another repository with the same connection.
+		status, body := request(t, http.MethodPost, p.grafanaURL+gitSync+"repositories", readFile(t, "repository.json"))
+		require.Equal(t, http.StatusCreated, status, body)
+
+		require.NoError(t, p.client.CoreV1().Secrets(namespace).Delete(t.Context(), "git-sync", metav1.DeleteOptions{}))
+		p.eventuallyGone(t, gitSync+"repositories/e2e")
+		time.Sleep(3 * time.Second)
+		p.eventually(t, gitSync+"connections/e2e")
+
+		status, body = request(t, http.MethodDelete, p.grafanaURL+gitSync+"repositories/other", "")
+		require.Equal(t, http.StatusOK, status, body)
+		p.eventuallyGone(t, gitSync+"connections/e2e")
 	})
 }

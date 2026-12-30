@@ -1,7 +1,8 @@
 # grafana-sidecar
 
 A Kubernetes sidecar that provisions Grafana from ConfigMaps and Secrets. One container handles data sources, plugins,
-alerting, dashboards and access control. It needs no custom resource definitions.
+alerting, dashboards, access control and everything Grafana offers through its `/apis` API, such as Git Sync
+repositories and folders. It needs no custom resource definitions.
 
 It is meant to replace [k8s-sidecar](https://github.com/kiwigrid/k8s-sidecar) in the
 [Grafana Helm chart](https://github.com/grafana-community/helm-charts/tree/main/charts/grafana), where every kind of
@@ -17,6 +18,9 @@ It needs Grafana 13.4 or later.
 3. Then it asks Grafana to reload, once per provisioner with changed files. A failed reload is repeated until it
    succeeds.
 
+Git Sync repositories and other API objects are not written to disk. The sidecar sends those that changed to the API
+of Grafana instead of a reload.
+
 At startup nothing is written before all resources of a provisioner are known, so any number of resources leads to a
 single reload.
 
@@ -25,7 +29,7 @@ resource was deleted in the meantime and repeats a reload that did not happen.
 
 ## Configuration
 
-The sidecar reads one YAML file, by default `/etc/grafana-sidecar/config.yaml`. This is enough to replace three
+The sidecar reads one YAML file, by default `/etc/grafana-sidecar/config.yaml`. This is enough to replace four
 k8s-sidecar containers:
 
 ```yaml
@@ -35,6 +39,7 @@ provisioners:
   - type: dashboards
     namespaces: [ALL]
     folderAnnotation: grafana_folder
+  - type: repositories
 ```
 
 All settings with their defaults:
@@ -64,7 +69,7 @@ Settings of every provisioner:
 | `type`          | required                      | See below.                                                                      |
 | `name`          | the type                      | Unique name for logs and metrics.                                               |
 | `labelSelector` | depends on the type           | Any Kubernetes label selector, such as `grafana_dashboard` or `team in (a, b)`. |
-| `resource`      | `both`                        | `configmap`, `secret` or `both`.                                                |
+| `resource`      | `both`                        | `configmap`, `secret` or `both`. `secret` for repositories.                     |
 | `namespaces`    | the namespace of the pod      | List of namespaces, or `[ALL]`.                                                 |
 | `names`         | `[]`                          | Read only these resources, given as `[[namespace/]kind/]name`. Replaces the label selector. |
 | `method`        | `watch`                       | `poll` lists the resources periodically instead.                                |
@@ -97,6 +102,92 @@ Settings of every provisioner:
 Keys that end in `.json.gz` are decompressed and lose the `.gz`.
 
 If several resources provide the same file, the oldest resource wins and a warning is logged.
+
+### Provisioners that apply manifests
+
+These send objects to the `/apis` API of Grafana. ConfigMaps and Secrets contain them as YAML or JSON, with any number
+of documents per key:
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: my-repository
+  labels:
+    grafana_repository: "1"
+stringData:
+  repository.yaml: |
+    apiVersion: provisioning.grafana.app/v0alpha1
+    kind: Repository
+    metadata:
+      name: my-repository
+    spec:
+      title: My repository
+      type: github
+      sync: {enabled: true, target: folder, intervalSeconds: 60}
+      workflows: []
+      github: {url: https://github.com/example/dashboards, branch: main}
+    secure:
+      token: {create: <token>}
+```
+
+To authenticate as a GitHub App, add a `Connection` and reference it in the repository. Both can be in the same Secret.
+The private key is the base64-encoded content of the PEM file on a single line:
+
+```yaml
+apiVersion: provisioning.grafana.app/v0alpha1
+kind: Connection
+metadata:
+  name: github-app
+spec:
+  title: GitHub App
+  type: github
+  url: https://github.com
+  github: {appID: "123456", installationID: "7890123"}
+  webhook: {disabled: true}
+secure:
+  privateKey: {create: <base64-encoded PEM>}
+---
+apiVersion: provisioning.grafana.app/v0alpha1
+kind: Repository
+metadata:
+  name: my-repository
+spec:
+  title: My repository
+  type: github
+  connection: {name: github-app}
+  github: {url: https://github.com/example/dashboards, branch: main}
+  webhook: {disabled: true}
+  sync: {enabled: true, target: folder, intervalSeconds: 60}
+  workflows: []
+```
+
+- Connections are applied before repositories. A repository is skipped while its connection can't be applied.
+- Grafana refuses to delete a connection that a repository still uses, for example one created in the UI. The connection
+  stays then, and the next sync tries again.
+- If no manifest defines or references a connection, the credentials don't need the permission to list them.
+
+`repositories` handles the `Repository` and `Connection` objects of Git Sync. `manifests` handles the kinds you list, and
+has the default label selector `grafana_manifest`:
+
+```yaml
+provisioners:
+  - type: manifests
+    resources:                       # Applied in this order, so list what others need first.
+      - {group: folder.grafana.app, kind: Folder}
+      - {group: playlist.grafana.app, kind: Playlist}
+```
+
+| Setting          | Default | Description                                                                         |
+|------------------|---------|-------------------------------------------------------------------------------------|
+| `resources`      |         | Kinds the provisioner may manage. Manifests of other kinds are rejected.            |
+| `prune`          | `true`  | Delete objects this provisioner created when their manifest is gone.                |
+| `resyncInterval` | `10m`   | How often to look for objects that are missing in Grafana.                          |
+
+- Objects that were not created by the provisioner are never deleted. An object with the name of a manifest is taken over.
+- Nothing is deleted while any manifest is invalid or could not be applied.
+- Changes made in the Grafana UI are kept until the manifest changes.
+- `secure` values are only sent after they changed. A checksum of them is stored in an annotation of the object.
 
 ### Credentials
 
@@ -173,7 +264,7 @@ place, and `reload.initial: false` avoids a needless reload.
   with the user of Grafana, `runAsUser: 472`.
 - `GOMEMLIMIT` is set to 90 % of the memory limit of the container, unless the variable is set. The sidecar
   only watches the metadata of ConfigMaps and Secrets, and reads their content one by one when they change. With 500
-  dashboards of 40 KB each, it needs less than 50 MB.
+  dashboards of 40 KB each, it needs less than 50 MB. Manifests are kept in memory.
 - `/readyz` and `/healthz` succeed after the first sync to disk. They don't depend on Grafana.
   If a native sidecar restarts while it can't read from Kubernetes, `/readyz` keeps failing. Its startup probe makes the
   whole pod not ready then, so Grafana gets no traffic from its Service although it still runs.
@@ -204,10 +295,10 @@ containers:
     # ...
 ```
 
-- The init container writes all files and exits, so Grafana starts with them. It never contacts Grafana. If something
-  can't be read or written, it fails, and Kubernetes starts it again.
+- The init container writes all files and exits, so Grafana starts with them. It skips everything that goes to the API of
+  Grafana, and never contacts Grafana. If something can't be read or written, it fails, and Kubernetes starts it again.
 - The normal container continues with the state in the volumes. It only reloads Grafana for files that have changed since
-  the init container ran.
+  the init container ran, and it applies what goes to the API as soon as Grafana is up.
 
 ## Coming from k8s-sidecar
 

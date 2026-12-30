@@ -33,12 +33,24 @@ const (
 	TypeAccessControl Type = "access-control"
 	TypeAlerting      Type = "alerting"
 	TypeDashboards    Type = "dashboards"
+	// TypeManifests applies Grafana API objects instead of writing files.
+	TypeManifests Type = "manifests"
+	// TypeRepositories is TypeManifests preset for Git Sync.
+	TypeRepositories Type = "repositories"
+)
+
+// Kinds of Grafana's Git Sync.
+const (
+	GitSyncGroup   = "provisioning.grafana.app"
+	KindConnection = "Connection"
+	KindRepository = "Repository"
 )
 
 // typeOrder is the order in which provisioners are handled. It follows Grafana,
 // which provisions data sources first and dashboards last at startup.
 var typeOrder = []Type{
 	TypeDatasources, TypePlugins, TypeAccessControl, TypeAlerting, TypeDashboards,
+	TypeManifests, TypeRepositories,
 }
 
 type fileDefaults struct {
@@ -141,10 +153,17 @@ type Provisioner struct {
 	FolderAnnotation   string `json:"folderAnnotation"`
 	FolderPerNamespace bool   `json:"folderPerNamespace"`
 
+	// Settings of provisioners that write files.
 	AdditionalFolders []string `json:"additionalFolders"`
 	UniqueFilenames   bool     `json:"uniqueFilenames"`
 	FileMode          string   `json:"fileMode"`
 	Reload            Reload   `json:"reload"`
+
+	Resources []GroupKind `json:"resources"`
+
+	// Settings of provisioners that use the API.
+	Prune          *bool            `json:"prune"`
+	ResyncInterval *metav1.Duration `json:"resyncInterval"`
 }
 
 // Reload configures the request that makes Grafana read the files again.
@@ -154,6 +173,18 @@ type Reload struct {
 	// therefore reads the files anyway.
 	Initial *bool  `json:"initial"`
 	Path    string `json:"path"`
+}
+
+// GroupKind is a kind of Grafana API object a provisioner may manage.
+type GroupKind struct {
+	Group string `json:"group"`
+	Kind  string `json:"kind"`
+}
+
+// WritesFiles reports whether the provisioner writes files instead of calling the API.
+func (p *Provisioner) WritesFiles() bool {
+	_, ok := fileTypes[p.Type]
+	return ok
 }
 
 // Mode returns the parsed FileMode.
@@ -228,18 +259,47 @@ func (p *Provisioner) setDefaults(podNamespace string) {
 	defaults := fileTypes[p.Type]
 	setDefault(&p.LabelSelector, defaults.label)
 
-	setDefault(&p.Folder, defaults.folder)
-	setDefault(&p.Reload.Path, defaults.reloadPath)
-	setDefault(&p.Resource, ResourceBoth)
-	setDefault(&p.FolderAnnotation, DefaultFolderAnnotation)
-	setDefault(&p.FileMode, "0644")
+	if p.WritesFiles() {
+		setDefault(&p.Folder, defaults.folder)
+		setDefault(&p.Reload.Path, defaults.reloadPath)
+		setDefault(&p.Resource, ResourceBoth)
+		setDefault(&p.FolderAnnotation, DefaultFolderAnnotation)
+		setDefault(&p.FileMode, "0644")
 
-	if p.Reload.Enabled == nil {
-		p.Reload.Enabled = new(true)
+		if p.Reload.Enabled == nil {
+			p.Reload.Enabled = new(true)
+		}
+
+		if p.Reload.Initial == nil {
+			p.Reload.Initial = new(true)
+		}
+
+		return
 	}
 
-	if p.Reload.Initial == nil {
-		p.Reload.Initial = new(true)
+	if p.Type == TypeRepositories {
+		setDefault(&p.LabelSelector, "grafana_repository")
+		// Repository manifests usually contain tokens.
+		setDefault(&p.Resource, ResourceSecret)
+
+		if len(p.Resources) == 0 {
+			// Repositories can reference connections.
+			p.Resources = []GroupKind{
+				{Group: GitSyncGroup, Kind: KindConnection},
+				{Group: GitSyncGroup, Kind: KindRepository},
+			}
+		}
+	}
+
+	setDefault(&p.LabelSelector, "grafana_manifest")
+	setDefault(&p.Resource, ResourceBoth)
+
+	if p.Prune == nil {
+		p.Prune = new(true)
+	}
+
+	if p.ResyncInterval == nil {
+		p.ResyncInterval = &metav1.Duration{Duration: 10 * time.Minute}
 	}
 }
 
@@ -277,12 +337,14 @@ func (c *Config) validate() error {
 
 		names[p.Name] = true
 
-		folder := filepath.Clean(p.Folder)
-		if other, ok := folders[folder]; ok {
-			errs = append(errs, fmt.Errorf("provisioners[%d]: folder %s is already used by %q", i, folder, other))
-		}
+		if p.WritesFiles() {
+			folder := filepath.Clean(p.Folder)
+			if other, ok := folders[folder]; ok {
+				errs = append(errs, fmt.Errorf("provisioners[%d]: folder %s is already used by %q", i, folder, other))
+			}
 
-		folders[folder] = p.Name
+			folders[folder] = p.Name
+		}
 
 		for _, err := range p.validate() {
 			errs = append(errs, fmt.Errorf("provisioners[%d] (%s): %w", i, p.Name, err))
@@ -337,7 +399,13 @@ func (p *Provisioner) validate() []error {
 		}
 	}
 
-	return append(errs, p.validateFiles()...)
+	if p.WritesFiles() {
+		return append(errs, p.validateFiles()...)
+	}
+
+	errs = append(errs, p.validateAPI()...)
+
+	return append(errs, p.validateManifests()...)
 }
 
 func (p *Provisioner) validateFiles() []error {
@@ -355,6 +423,45 @@ func (p *Provisioner) validateFiles() []error {
 
 	if !strings.HasPrefix(p.Reload.Path, "/") {
 		errs = append(errs, fmt.Errorf("reload.path %q must start with /", p.Reload.Path))
+	}
+
+	if len(p.Resources) > 0 || p.Prune != nil || p.ResyncInterval != nil {
+		errs = append(errs, fmt.Errorf("resources, prune and resyncInterval are not supported for type %s", p.Type))
+	}
+
+	return errs
+}
+
+func (p *Provisioner) validateManifests() []error {
+	var errs []error
+
+	if len(p.Resources) == 0 {
+		errs = append(errs, errors.New("resources must list the group and kind of the objects to manage"))
+	}
+
+	for _, r := range p.Resources {
+		if r.Group == "" || r.Kind == "" {
+			errs = append(errs, errors.New("resources entries need a group and a kind"))
+		}
+	}
+
+	if p.Folder != "" || p.FolderAnnotation != "" || p.FolderPerNamespace {
+		errs = append(errs, fmt.Errorf("folder settings are not supported for type %s", p.Type))
+	}
+
+	return errs
+}
+
+// validateAPI checks what all provisioners that use the API have in common.
+func (p *Provisioner) validateAPI() []error {
+	var errs []error
+
+	if p.ResyncInterval.Duration < 0 {
+		errs = append(errs, errors.New("resyncInterval must not be negative"))
+	}
+
+	if len(p.AdditionalFolders) > 0 || p.UniqueFilenames || p.FileMode != "" || p.Reload != (Reload{}) {
+		errs = append(errs, errors.New("file settings are only supported for provisioners that write files"))
 	}
 
 	return errs

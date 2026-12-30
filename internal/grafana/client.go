@@ -5,12 +5,18 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"strings"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/metadata"
+	"k8s.io/client-go/rest"
 
 	"github.com/grafana-community/grafana-sidecar/internal/config"
 	"github.com/grafana-community/grafana-sidecar/internal/secretfile"
@@ -47,6 +53,10 @@ func oneLine(body []byte) string { return strings.Join(strings.Fields(string(bod
 type Client struct {
 	baseURL string
 	http    *http.Client
+	// anonymous sends no credentials.
+	anonymous *http.Client
+	dynamic   dynamic.Interface
+	metadata  metadata.Interface
 }
 
 // NewClient creates a Client.
@@ -73,7 +83,25 @@ func NewClient(cfg *config.Grafana) (*Client, error) {
 	httpClient := &http.Client{
 		Timeout: cfg.Timeout.Duration, Transport: &authTransport{cfg: cfg, next: transport}, CheckRedirect: noRedirect,
 	}
-	return &Client{baseURL: strings.TrimRight(cfg.URL, "/"), http: httpClient}, nil
+	anonymous := &http.Client{Timeout: cfg.Timeout.Duration, Transport: transport, CheckRedirect: noRedirect}
+
+	baseURL := strings.TrimRight(cfg.URL, "/")
+
+	// The default rate limit is meant for the Kubernetes API and would make
+	// hundreds of objects take minutes.
+	restConfig := &rest.Config{Host: baseURL, QPS: -1}
+
+	dyn, err := dynamic.NewForConfigAndClient(restConfig, httpClient)
+	if err != nil {
+		return nil, fmt.Errorf("create Grafana client: %w", err)
+	}
+
+	meta, err := metadata.NewForConfigAndClient(restConfig, httpClient)
+	if err != nil {
+		return nil, fmt.Errorf("create Grafana metadata client: %w", err)
+	}
+
+	return &Client{baseURL: baseURL, http: httpClient, anonymous: anonymous, dynamic: dyn, metadata: meta}, nil
 }
 
 type authTransport struct {
@@ -139,18 +167,23 @@ func (t *authTransport) send(req *http.Request, unauthorized error) (*http.Respo
 // Reload makes Grafana read provisioning files again. Grafana answers after it
 // has applied them.
 func (c *Client) Reload(ctx context.Context, path string) error {
-	return c.do(ctx, http.MethodPost, path)
+	return do(ctx, c.http, http.MethodPost, c.baseURL, path, nil)
 }
 
-func (c *Client) do(ctx context.Context, method, path string) error {
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, http.NoBody)
+// Health returns an error if Grafana or its database is down.
+func (c *Client) Health(ctx context.Context) error {
+	return do(ctx, c.anonymous, http.MethodGet, c.baseURL, "/api/health", nil)
+}
+
+func do(ctx context.Context, client *http.Client, method, baseURL, path string, into any) error {
+	req, err := http.NewRequestWithContext(ctx, method, baseURL+path, http.NoBody)
 	if err != nil {
 		return fmt.Errorf("create request: %w", err)
 	}
 
 	req.Header.Set("Accept", "application/json")
 
-	res, err := c.http.Do(req)
+	res, err := client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -165,7 +198,60 @@ func (c *Client) do(ctx context.Context, method, path string) error {
 		})
 	}
 
-	_, _ = io.Copy(io.Discard, res.Body) //nolint:errcheck // Lets the connection be reused.
+	if into == nil {
+		_, _ = io.Copy(io.Discard, res.Body) //nolint:errcheck // Lets the connection be reused.
+		return nil
+	}
+
+	if err := json.NewDecoder(res.Body).Decode(into); err != nil {
+		return fmt.Errorf("%s %s: decode response: %w", method, path, err)
+	}
 
 	return nil
 }
+
+// PreferredVersion returns the version Grafana prefers for an API group, or ""
+// if it doesn't serve the group.
+func (c *Client) PreferredVersion(ctx context.Context, group string) (string, error) {
+	var g metav1.APIGroup
+
+	err := do(ctx, c.http, http.MethodGet, c.baseURL, "/apis/"+group, &g)
+	if isNotFound(err) {
+		return "", nil
+	}
+
+	return g.PreferredVersion.Version, err
+}
+
+// ResourceName returns the plural name of a kind, or "" if Grafana doesn't serve it.
+func (c *Client) ResourceName(ctx context.Context, group, version, kind string) (string, error) {
+	var list metav1.APIResourceList
+
+	err := do(ctx, c.http, http.MethodGet, c.baseURL, "/apis/"+group+"/"+version, &list)
+	if isNotFound(err) {
+		return "", nil
+	}
+
+	if err != nil {
+		return "", err
+	}
+
+	for i := range list.APIResources {
+		if r := &list.APIResources[i]; r.Kind == kind && !strings.Contains(r.Name, "/") {
+			return r.Name, nil
+		}
+	}
+
+	return "", nil
+}
+
+func isNotFound(err error) bool {
+	var statusErr *StatusError
+	return errors.As(err, &statusErr) && statusErr.Code == http.StatusNotFound
+}
+
+// Metadata returns a client that leaves out the content of objects.
+func (c *Client) Metadata() metadata.Interface { return c.metadata }
+
+// Dynamic returns a client for the objects of the Grafana API.
+func (c *Client) Dynamic() dynamic.Interface { return c.dynamic }

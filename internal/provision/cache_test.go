@@ -10,6 +10,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	"github.com/grafana-community/grafana-sidecar/internal/kube"
 )
 
@@ -66,6 +68,33 @@ func TestFilesLoadsOnlyChanges(t *testing.T) {
 	require.ErrorIs(t, f.Stage(t.Context(), []kube.Object{s.object("a", "2")}), errUnavailable)
 	assertFile(t, "1", dir, "a.json")
 	assertFile(t, "2", dir, "b.json")
+}
+
+func TestManifestsFailedLoadDeletesNothing(t *testing.T) {
+	t.Parallel()
+
+	m, client := newManifests(t)
+	s := &server{content: map[string]kube.Content{"a": {Text: map[string]string{"a": repository("a", "A", "t")}}}}
+
+	require.NoError(t, m.Stage(t.Context(), []kube.Object{s.object("a", "1")}))
+
+	changed, err := m.Publish(t.Context())
+	require.NoError(t, err)
+	require.True(t, changed)
+
+	s.err = errUnavailable
+	restarted := NewManifests(m.cfg, &fakeAPI{client: client}, m.logger)
+
+	for _, m := range []*Manifests{m, restarted} {
+		require.ErrorIs(t, m.Stage(t.Context(), []kube.Object{s.object("a", "2")}), errUnavailable)
+
+		_, err = m.Publish(t.Context())
+		require.NoError(t, err)
+
+		list, err := client.Resource(repositories).Namespace(m.namespace).List(t.Context(), metav1.ListOptions{})
+		require.NoError(t, err)
+		assert.Len(t, list.Items, 1)
+	}
 }
 
 func TestFilesFailedLoadWhileWriting(t *testing.T) {
