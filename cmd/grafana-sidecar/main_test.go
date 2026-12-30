@@ -260,10 +260,19 @@ func TestAddressInUse(t *testing.T) {
 func start(t *testing.T, configFile string) (stop func() error) {
 	t.Helper()
 
+	_, stop = startAt(t, configFile)
+
+	return stop
+}
+
+// startAt is start with more flags. It also returns the address of the endpoints.
+func startAt(t *testing.T, configFile string, args ...string) (address string, stop func() error) {
+	t.Helper()
+
 	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 
-	address := listener.Addr().String()
+	address = listener.Addr().String()
 	require.NoError(t, listener.Close())
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -272,7 +281,7 @@ func start(t *testing.T, configFile string) (stop func() error) {
 	done := make(chan error, 1)
 
 	go func() {
-		done <- run(ctx, []string{"--config.file=" + configFile, "--web.listen-address=" + address}, io.Discard)
+		done <- run(ctx, append(args, "--config.file="+configFile, "--web.listen-address="+address), io.Discard)
 	}()
 
 	require.Eventually(t, func() bool {
@@ -291,7 +300,7 @@ func start(t *testing.T, configFile string) (stop func() error) {
 		return res.StatusCode == http.StatusOK
 	}, 10*time.Second, 10*time.Millisecond, "not ready")
 
-	return func() error {
+	return address, func() error {
 		cancel()
 
 		return <-done

@@ -83,6 +83,23 @@ Settings of every provisioner:
 | `method`        | `watch`                       | `poll` lists the resources periodically instead.                                |
 | `pollInterval`  | `1m`                          |                                                                                 |
 
+### Changing the configuration
+
+The sidecar looks for changes of the configuration file every ten seconds and uses the new one without a restart, so
+Grafana doesn't restart either. Kubernetes needs up to about a minute to update a mounted ConfigMap.
+
+- If the new configuration can't be used, an error is logged and the last one stays in use. The metric
+  `grafana_sidecar_config_last_reload_successful` is 0 then.
+- The sidecar reads all resources again and compares them with Grafana, as after a restart. `/readyz` keeps succeeding
+  in the meantime. Counters in `/metrics` start again at zero.
+- If a provisioner that writes files is removed or gets another `folder`, its old files are deleted. Objects that a
+  provisioner has created through the API stay in Grafana.
+- Flags, environment variables and volumes only change with a restart of the pod. This also applies to a folder that
+  needs a new volume, and to permissions that the service account doesn't have yet.
+- Don't mount the file with `subPath`, because Kubernetes doesn't update such files.
+- An annotation with a checksum of the configuration, as is common in Helm charts, still restarts the whole pod. Remove
+  it to benefit from this.
+
 ### Provisioners that write files
 
 | Type             | Default label selector   | Default folder                             |
@@ -498,6 +515,7 @@ LAST SEEN   TYPE      REASON    OBJECT                   MESSAGE
 |------------------------|------------------------------------|------------------------------------------------------|
 | `--config.file`        | `/etc/grafana-sidecar/config.yaml` |                                                      |
 | `--config.check`       | `false`                            | Validate the configuration and exit.                 |
+| `--config.reload-interval` | `10s`                          | How often to look for changes of the configuration file. `0` disables it. |
 | `--once`               | `false`                            | Write all files once and exit, for init containers.  |
 | `--web.listen-address` | `:8080`                            |                                                      |
 | `--log.level`          | `info`                             | `debug`, `info`, `warn` or `error`.                  |

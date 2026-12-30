@@ -460,15 +460,19 @@ func (c *Config) validate() error {
 		errs = append(errs, errors.New("grafana.url must not contain credentials"))
 	}
 
-	for name, d := range map[string]time.Duration{
-		"grafana.timeout":           c.Grafana.Timeout.Duration,
-		"sync.debounce":             c.Sync.Debounce.Duration,
-		"sync.maxDelay":             c.Sync.MaxDelay.Duration,
-		"downloads.timeout":         c.Downloads.Timeout.Duration,
-		"downloads.refreshInterval": c.Downloads.RefreshInterval.Duration,
+	// In a fixed order, so that the same mistakes always lead to the same error.
+	for _, d := range []struct {
+		name  string
+		value time.Duration
+	}{
+		{"grafana.timeout", c.Grafana.Timeout.Duration},
+		{"sync.debounce", c.Sync.Debounce.Duration},
+		{"sync.maxDelay", c.Sync.MaxDelay.Duration},
+		{"downloads.timeout", c.Downloads.Timeout.Duration},
+		{"downloads.refreshInterval", c.Downloads.RefreshInterval.Duration},
 	} {
-		if d < 0 {
-			errs = append(errs, fmt.Errorf("%s must not be negative", name))
+		if d.value < 0 {
+			errs = append(errs, fmt.Errorf("%s must not be negative", d.name))
 		}
 	}
 
