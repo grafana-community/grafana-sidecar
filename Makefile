@@ -17,6 +17,7 @@ test: ## Run the unit tests.
 .PHONY: lint
 lint: ## Run the linters.
 	golangci-lint run
+	cd test/e2e && golangci-lint run
 
 .PHONY: image
 image: ## Build the container image with GoReleaser.
@@ -25,3 +26,7 @@ image: ## Build the container image with GoReleaser.
 .PHONY: 3rdpartylicenses
 3rdpartylicenses: ## Collect the licenses of the dependencies.
 	go run github.com/google/go-licenses/v2@v2.0.1 save ./cmd/grafana-sidecar --save_path=3rdpartylicenses
+
+.PHONY: e2e
+e2e: image ## Test the image with a real Kubernetes API server and Grafana.
+	cd test/e2e && IMAGE=$(IMAGE) go test -count=1 -timeout 10m ./...

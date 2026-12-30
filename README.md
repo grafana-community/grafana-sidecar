@@ -7,11 +7,241 @@ It is meant to replace [k8s-sidecar](https://github.com/kiwigrid/k8s-sidecar) in
 [Grafana Helm chart](https://github.com/grafana-community/helm-charts/tree/main/charts/grafana), where every kind of
 provisioning needs its own container.
 
+It needs Grafana 13.4 or later.
+
+## How it works
+
+1. The sidecar watches the ConfigMaps and Secrets of all provisioners. A change only marks a provisioner as outdated.
+2. When no further change arrives for a second, it writes the complete current state of all outdated provisioners to
+   disk. Files are replaced atomically and only if their content differs.
+3. Then it asks Grafana to reload, once per provisioner with changed files. A failed reload is repeated until it
+   succeeds.
+
+At startup nothing is written before all resources of a provisioner are known, so any number of resources leads to a
+single reload.
+
+A small state file next to the provisioned files lets the sidecar clean up after a restart: it removes files whose
+resource was deleted in the meantime and repeats a reload that did not happen.
+
+## Configuration
+
+The sidecar reads one YAML file, by default `/etc/grafana-sidecar/config.yaml`. This is enough to replace three
+k8s-sidecar containers:
+
+```yaml
+provisioners:
+  - type: datasources
+  - type: alerting
+  - type: dashboards
+    namespaces: [ALL]
+    folderAnnotation: grafana_folder
+```
+
+All settings with their defaults:
+
+```yaml
+grafana:
+  url: http://localhost:3000   # May contain a path.
+  usernameFile: ""             # See "Credentials".
+  passwordFile: ""
+  tokenFile: ""
+  tokenHeader: Authorization
+  caFile: ""
+  insecureSkipVerify: false
+  timeout: 1m
+kubernetes:
+  insecureSkipVerify: false
+sync:
+  debounce: 1s                 # Sync when no change arrived for this long,
+  maxDelay: 10s                # but at the latest after this time.
+provisioners: []
+```
+
+Settings of every provisioner:
+
+| Setting         | Default                       | Description                                                                     |
+|-----------------|-------------------------------|---------------------------------------------------------------------------------|
+| `type`          | required                      | See below.                                                                      |
+| `name`          | the type                      | Unique name for logs and metrics.                                               |
+| `labelSelector` | depends on the type           | Any Kubernetes label selector, such as `grafana_dashboard` or `team in (a, b)`. |
+| `resource`      | `both`                        | `configmap`, `secret` or `both`.                                                |
+| `namespaces`    | the namespace of the pod      | List of namespaces, or `[ALL]`.                                                 |
+| `names`         | `[]`                          | Read only these resources, given as `[[namespace/]kind/]name`. Replaces the label selector. |
+| `method`        | `watch`                       | `poll` lists the resources periodically instead.                                |
+| `pollInterval`  | `1m`                          |                                                                                 |
+
+### Provisioners that write files
+
+| Type             | Default label selector   | Default folder                             |
+|------------------|--------------------------|--------------------------------------------|
+| `datasources`    | `grafana_datasource`     | `/etc/grafana/provisioning/datasources`    |
+| `plugins`        | `grafana_plugin`         | `/etc/grafana/provisioning/plugins`        |
+| `access-control` | `grafana_access_control` | `/etc/grafana/provisioning/access-control` |
+| `alerting`       | `grafana_alert`          | `/etc/grafana/provisioning/alerting`       |
+| `dashboards`     | `grafana_dashboard`      | `/tmp/dashboards`                          |
+
+`access-control` needs Grafana Enterprise.
+
+| Setting              | Default                        | Description                                                            |
+|----------------------|--------------------------------|------------------------------------------------------------------------|
+| `folder`             | see above                      | Where files are written.                                               |
+| `folderAnnotation`   | `k8s-sidecar-target-directory` | Annotation of a resource with another folder, relative to `folder` or absolute. |
+| `additionalFolders`  | `[]`                           | Folders outside of `folder` that the annotation may use.               |
+| `folderPerNamespace` | `false`                        | Put files into a subfolder named after the namespace.                  |
+| `uniqueFilenames`    | `false`                        | Name files `namespace_<namespace>.<kind>_<name>.<key>`.                |
+| `fileMode`           | `"0644"`                       |                                                                        |
+| `reload.enabled`     | `true`                         |                                                                        |
+| `reload.initial`     | `true`                         | Set to `false` if Grafana starts after the first sync.                 |
+| `reload.path`        | depends on the type            | Path of the reload endpoint.                                           |
+
+Keys that end in `.json.gz` are decompressed and lose the `.gz`.
+
+If several resources provide the same file, the oldest resource wins and a warning is logged.
+
+### Credentials
+
+Reloads need a Grafana server admin. The credentials come from the environment variables `GRAFANA_API_USERNAME` and
+`GRAFANA_API_PASSWORD`, or `GRAFANA_API_TOKEN`, or from the files in the configuration. Files are read for every
+request, so they can be rotated. A token is used instead of a username and password if both are set.
+
+If Grafana rejects the username or password, the sidecar waits five minutes before the next attempt, because Grafana
+locks users after repeated failures. A rejected token is tried again after at most one minute. Files are still written
+in the meantime.
+
+#### Service account token
+
+The sidecar can log in with the service account of its pod, so that no password has to be stored. Mount a token with its
+own audience into the sidecar:
+
+```yaml
+volumes:
+  - name: grafana-token
+    projected:
+      sources:
+        - serviceAccountToken:
+            path: token
+            audience: grafana
+            expirationSeconds: 3600
+```
+
+```yaml
+grafana:
+  tokenFile: /var/run/secrets/grafana/token   # The mount path of the volume.
+  tokenHeader: X-JWT-Assertion
+```
+
+Then let Grafana trust the tokens of the cluster. Replace `monitoring:grafana` with the namespace and the name of the
+service account:
+
+```ini
+[auth.jwt]
+enabled = true
+header_name = X-JWT-Assertion
+username_claim = sub
+auto_sign_up = true
+jwk_set_url = https://kubernetes.default.svc/openid/v1/jwks
+jwk_set_bearer_token_file = /var/run/secrets/kubernetes.io/serviceaccount/token
+tls_client_ca = /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+expect_claims = {"aud": ["grafana"]}
+role_attribute_path = sub == 'system:serviceaccount:monitoring:grafana' && 'GrafanaAdmin'
+role_attribute_strict = true
+allow_assign_grafana_admin = true
+```
+
+- Keep the comparison with `sub`. Without it, every service account in the cluster can become a Grafana admin.
+- Keep the audience. The default token of the pod is meant for the Kubernetes API and must not be sent to Grafana.
+- Grafana creates a user named after the `sub` claim at the first login.
+- Grafana reads the signing keys with the default token of the pod, so `automountServiceAccountToken` must be on.
+- Grafana has only one `[auth.jwt]` section. If users already log in through it, use one of the other credentials.
+
+## Running
+
+| Flag                   | Default                            | Description                                          |
+|------------------------|------------------------------------|------------------------------------------------------|
+| `--config.file`        | `/etc/grafana-sidecar/config.yaml` |                                                      |
+| `--config.check`       | `false`                            | Validate the configuration and exit.                 |
+| `--once`               | `false`                            | Write all files once and exit, for init containers.  |
+| `--web.listen-address` | `:8080`                            |                                                      |
+| `--log.level`          | `info`                             | `debug`, `info`, `warn` or `error`.                  |
+| `--log.format`         | `json`                             | `json` or `logfmt`.                                  |
+
+The recommended setup is a [native sidecar](https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/): an
+init container with `restartPolicy: Always` and a startup probe on `/readyz`. Grafana then starts with all files in
+place, and `reload.initial: false` avoids a needless reload.
+
+- The image is based on distroless and runs as user 65532. If other containers share its volumes, set `fsGroup` or run it
+  with the user of Grafana, `runAsUser: 472`.
+- `GOMEMLIMIT` is set to 90 % of the memory limit of the container, unless the variable is set. The sidecar
+  only watches the metadata of ConfigMaps and Secrets, and reads their content one by one when they change. With 500
+  dashboards of 40 KB each, it needs less than 50 MB.
+- `/readyz` and `/healthz` succeed after the first sync to disk. They don't depend on Grafana.
+  If a native sidecar restarts while it can't read from Kubernetes, `/readyz` keeps failing. Its startup probe makes the
+  whole pod not ready then, so Grafana gets no traffic from its Service although it still runs.
+- `/livez` succeeds while the process runs. Use this one for liveness probes.
+- `/metrics` has Prometheus metrics with the prefix `grafana_sidecar_`.
+
+The service account needs `get`, `list` and `watch` for the ConfigMaps and Secrets it reads. With `names`, the
+permissions can be limited with `resourceNames`; together with `method: poll`, `get` is enough.
+
+### Clusters without native sidecars
+
+Kubernetes before 1.29 doesn't support native sidecars by default. Run the sidecar twice there, with the same image,
+configuration and volumes:
+
+```yaml
+initContainers:
+  - name: grafana-sidecar-init
+    image: ghcr.io/grafana-community/grafana-sidecar
+    args: [--once]
+    volumeMounts: &sidecarMounts
+      - {name: sidecar-config, mountPath: /etc/grafana-sidecar}
+      - {name: provisioning, mountPath: /etc/grafana/provisioning}
+containers:
+  - name: grafana-sidecar
+    image: ghcr.io/grafana-community/grafana-sidecar
+    volumeMounts: *sidecarMounts
+  - name: grafana
+    # ...
+```
+
+- The init container writes all files and exits, so Grafana starts with them. It never contacts Grafana. If something
+  can't be read or written, it fails, and Kubernetes starts it again.
+- The normal container continues with the state in the volumes. It only reloads Grafana for files that have changed since
+  the init container ran.
+
+## Coming from k8s-sidecar
+
+| k8s-sidecar                                | grafana-sidecar                                                |
+|--------------------------------------------|----------------------------------------------------------------|
+| `LABEL`, `LABEL_VALUE`                     | `labelSelector`                                                |
+| `FOLDER`, `FOLDER_ANNOTATION`, `FOLDER_PER_NAMESPACE` | `folder`, `folderAnnotation`, `folderPerNamespace`  |
+| `NAMESPACE`, `RESOURCE`, `RESOURCE_NAME`   | `namespaces`, `resource`, `names`                              |
+| `METHOD=WATCH`, `SLEEP`, `LIST`            | `method: watch`, `method: poll`, `--once`                      |
+| `SLEEP_TIME`                               | `pollInterval`                                                 |
+| `UNIQUE_FILENAMES`, `DEFAULT_FILE_MODE`    | `uniqueFilenames`, `fileMode`                                  |
+| `REQ_SKIP_INIT`                            | `reload.initial: false`                                        |
+| `REQ_URL`                                  | `grafana.url` and `reload.path`                                |
+| `REQ_USERNAME`, `REQ_PASSWORD`, `REQ_TOKEN_FILE` | see [Credentials](#credentials)                          |
+| `SKIP_TLS_VERIFY`, `REQ_SKIP_TLS_VERIFY`   | `insecureSkipVerify` of `kubernetes` and `grafana`             |
+| `REQ_RETRY_*`, `WATCH_*_TIMEOUT`, `IGNORE_ALREADY_PROCESSED` | not needed                                   |
+
+Different on purpose:
+
+- The folder annotation can't point outside of `folder` and `additionalFolders`.
+- There are no notifiers, because Grafana has removed legacy alerting.
+- `REQ_METHOD` and `REQ_PAYLOAD` are gone, because Grafana's reload endpoints don't need them.
+- `SCRIPT` is gone. The image has no shell or other tools that a script could use.
+- `.json.gz` files are decompressed.
+
+Grafana itself keeps a data source or an alerting resource when its file disappears. Use `prune: true` or
+`deleteDatasources` in the data source file and the `delete...` lists of alerting files to remove them.
+
 ## Development
 
 ```sh
 make lint test
 make image # Needs GoReleaser and Docker.
+make e2e   # Needs Docker. Uses Testcontainers to run the image with a Kubernetes API server and Grafana.
 ```
 
 ## License

@@ -1,0 +1,9 @@
+grafana:
+  tokenFile: /kube/token
+  tokenHeader: X-JWT-Assertion
+provisioners:
+  - type: datasources
+  - type: alerting
+  - type: dashboards
+    name: dashboard-files
+    labelSelector: grafana_dashboard_file
