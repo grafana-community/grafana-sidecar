@@ -605,6 +605,18 @@ make image # Needs GoReleaser and Docker.
 make e2e   # Needs Docker. Uses Testcontainers to run the image with a Kubernetes API server and Grafana.
 ```
 
+### Releases
+
+Every merge into `main` that changes the sidecar creates a release. The title of the pull request decides the version:
+
+| Title                                | Next version after 0.1.0 |
+| ------------------------------------ | ------------------------ |
+| `feat: …`, `feat!: …` or `fix!: …`   | 0.2.0                    |
+| `fix: …`                             | 0.1.1                    |
+| `docs: …` or `chore: …`              | No release               |
+
+Breaking changes don't lead to 1.0.0 as long as `version_ceiling` is set in [.semrel.yaml](.semrel.yaml).
+
 ## License
 
 [MIT](LICENSE)

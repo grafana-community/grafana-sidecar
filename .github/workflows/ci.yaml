@@ -11,6 +11,10 @@ on:
 
 permissions: {}
 
+env:
+  # renovate: go=github.com/SemRels/semrel
+  SEMREL_VERSION: v0.32.1
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -61,8 +65,14 @@ jobs:
 
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
+          # renovate: github=goreleaser/goreleaser
           version: v2.20.6
           install-only: true
+
+      # Shows the next version. semrel skips branches other than main, so it
+      # gets main as the branch of a pull request.
+      - name: semrel --dry-run
+        run: GITHUB_HEAD_REF=main go run "github.com/SemRels/semrel/cmd/semrel@$SEMREL_VERSION" release --dry-run
 
       # Builds everything that a release has, then tests the image.
       - name: make e2e
@@ -100,6 +110,7 @@ jobs:
       - name: golangci-lint
         uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
+          # renovate: github=golangci/golangci-lint
           version: v2.14.0
           working-directory: ${{ matrix.directory }}
 
@@ -160,10 +171,54 @@ jobs:
           echo "Some checks have failed!"
           exit 1
 
+  release:
+    name: Release
+    if: github.repository_owner == 'grafana-community' && github.ref == 'refs/heads/main'
+    needs:
+      - build
+      - lint
+      - goreleaser
+      - super-lint
+    runs-on: ubuntu-26.04
+    concurrency: create-tag
+    permissions:
+      actions: write
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: 'true' # semrel pushes the tag with git.
+          fetch-depth: 0
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27'
+          cache: false # As in the publish job.
+
+      # Creates the next tag from the conventional commits since the last one
+      # (.semrel.yaml).
+      - name: Create the next tag
+        id: semrel
+        run: go run "github.com/SemRels/semrel/cmd/semrel@$SEMREL_VERSION" release --github-output
+        env:
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+
+      # A tag pushed with GITHUB_TOKEN does not trigger the tag push run of CI,
+      # but a workflow_dispatch does (same as tag.yaml). The run on the tag
+      # publishes the release.
+      - name: Dispatch CI on the new tag
+        if: steps.semrel.outputs.tag != ''
+        run: gh workflow run ci.yaml --ref "$TAG"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.semrel.outputs.tag }}
+
   publish:
     name: Publish package
     environment: Publish
-    # Tags created by the Create Tag workflow start CI by workflow_dispatch.
+    # Tags created by the release job or the Create Tag workflow start CI by workflow_dispatch.
     if: >-
       github.repository_owner == 'grafana-community'
       && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
@@ -207,6 +262,7 @@ jobs:
       - id: goreleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
+          # renovate: github=goreleaser/goreleaser
           version: v2.20.6
           args: release --clean
         env:

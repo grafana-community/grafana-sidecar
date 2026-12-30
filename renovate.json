@@ -1,0 +1,85 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigestsToSemver"
+  ],
+  "labels": ["🛠️ dependencies"],
+  "schedule": ["* * * * 5"],
+  "minimumReleaseAge": "7 days",
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "minimumReleaseAge": null
+  },
+  "semanticCommits": "enabled",
+  "automerge": true,
+  "platformAutomerge": true,
+  "configMigration": true,
+  "ignorePaths": ["**/testdata/**"],
+  "postUpdateOptions": ["gomodTidy"],
+  "packageRules": [
+    {
+      "groupName": "All go dependencies",
+      "matchManagers": ["gomod"],
+      "matchDatasources": ["go"]
+    },
+    {
+      "matchManagers": ["gomod"],
+      "matchDepTypes": ["indirect"],
+      "major": {"enabled": false},
+      "enabled": true
+    },
+    {
+      "description": "Updates of test dependencies must not create a release",
+      "groupName": "Go test dependencies",
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["github.com/stretchr/testify"],
+      "semanticCommitType": "chore"
+    },
+    {
+      "description": "The end-to-end tests have their own module",
+      "groupName": "Go test dependencies",
+      "matchManagers": ["gomod"],
+      "matchDatasources": ["go"],
+      "matchFileNames": ["test/e2e/**"],
+      "semanticCommitType": "chore"
+    },
+    {
+      "groupName": "go version",
+      "matchDatasources": ["golang-version"],
+      "rangeStrategy": "bump"
+    },
+    {
+      "groupName": "GitHub Actions",
+      "matchFileNames": [".github/workflows/**"],
+      "semanticCommitType": "chore",
+      "semanticCommitScope": "github-actions",
+      "separateMajorMinor": false,
+      "labels": ["chore"]
+    },
+    {
+      "groupName": "Go tools",
+      "matchFileNames": ["Makefile"],
+      "semanticCommitType": "chore",
+      "labels": ["chore"]
+    }
+  ],
+  "customManagers": [
+    {
+      "description": "Versions with a comment such as '# renovate: github=owner/name' above them",
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.github/workflows/.+\\.yaml$/"],
+      "matchStrings": [
+        "# renovate: (?<datasource>[^=\\s]+)=(?<depName>\\S+)\\s+\\S+: (?<currentValue>\\S+)"
+      ],
+      "datasourceTemplate": "{{#if (equals datasource 'github')}}github-tags{{else}}{{{datasource}}}{{/if}}",
+      "versioningTemplate": "semver"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^Makefile$/"],
+      "matchStrings": ["go run (?<depName>\\S+)@(?<currentValue>\\S+)"],
+      "datasourceTemplate": "go"
+    }
+  ]
+}
