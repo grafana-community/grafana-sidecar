@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/grafana-community/grafana-sidecar/internal/kube"
 	"github.com/grafana-community/grafana-sidecar/internal/secretfile"
@@ -33,10 +34,21 @@ type AdminPassword struct {
 
 type credentials struct {
 	username, password string
-	// wrong means that Grafana has rejected the password. It must not be tried
-	// again, because Grafana locks the user after a few attempts.
-	wrong bool
+
+	// checkErr and wrong are the result of the last login. It is not repeated
+	// before nextCheck.
+	checkErr  error
+	wrong     bool
+	nextCheck time.Time
 }
+
+// Grafana blocks a user for five minutes after five failed logins within that
+// time, and then rejects the correct password as well. So a login is not
+// repeated often, but it is repeated.
+const (
+	recheckError = 2 * time.Minute
+	recheckWrong = 6 * time.Minute
+)
 
 // NewAdminPassword creates an AdminPassword.
 func NewAdminPassword(users Users, logger *slog.Logger) *AdminPassword {
@@ -73,8 +85,13 @@ func adminCredentials() (username, password string, err error) {
 	username, userErr := grafanaEnv(adminUserEnv)
 	password, passwordErr := grafanaEnv(adminPasswordEnv)
 
-	if passwordErr == nil && password == "" {
+	switch {
+	case passwordErr != nil:
+	case password == "":
 		passwordErr = fmt.Errorf("%s is empty or not set", adminPasswordEnv)
+	case !utf8.ValidString(password):
+		// JSON can't transport it, so Grafana would get another password.
+		passwordErr = fmt.Errorf("%s is not valid UTF-8", adminPasswordEnv)
 	}
 
 	return cmp.Or(username, "admin"), password, errors.Join(userErr, passwordErr)
@@ -158,18 +175,23 @@ func (a *AdminPassword) Publish(ctx context.Context) (bool, error) {
 		return false, fmt.Errorf("find user %q: %w", a.pending.username, err)
 	}
 
-	if !a.pending.wrong {
+	if !time.Now().Before(a.pending.nextCheck) {
 		ok, err := a.users.CheckPassword(ctx, a.pending.username, a.pending.password)
-		if err != nil {
-			return false, fmt.Errorf("check the password of user %q: %w", a.pending.username, err)
-		}
-
-		if ok {
+		if ok && err == nil {
 			a.pending = nil
 			return false, nil
 		}
 
-		a.pending.wrong = true
+		a.pending.wrong, a.pending.checkErr = err == nil, err
+		a.pending.nextCheck = time.Now().Add(recheckWrong)
+
+		if err != nil {
+			a.pending.nextCheck = time.Now().Add(recheckError)
+		}
+	}
+
+	if !a.pending.wrong {
+		return false, fmt.Errorf("check the password of user %q: %w", a.pending.username, a.pending.checkErr)
 	}
 
 	if err := a.users.SetPassword(ctx, id, a.pending.password); err != nil {

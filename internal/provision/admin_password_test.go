@@ -78,41 +78,70 @@ func TestAdminPassword(t *testing.T) {
 func TestAdminPasswordRetries(t *testing.T) {
 	t.Setenv(adminPasswordEnv, "new")
 
-	users := &fakeUsers{findErr: errors.New("find"), checkErr: errors.New("check"), setErr: errors.New("set")}
-	a := newAdminPassword(users)
+	synctest.Test(t, func(t *testing.T) {
+		users := &fakeUsers{findErr: errors.New("find"), checkErr: errors.New("check"), setErr: errors.New("set")}
+		a := newAdminPassword(users)
 
-	require.NoError(t, a.Stage(t.Context(), nil))
+		require.NoError(t, a.Stage(t.Context(), nil))
 
-	publish := func(want error) {
-		t.Helper()
+		publish := func(want error) {
+			t.Helper()
+
+			for range 10 {
+				changed, err := a.Publish(t.Context())
+				assert.False(t, changed)
+				require.ErrorIs(t, err, want)
+			}
+		}
+
+		publish(users.findErr)
+		assert.Zero(t, users.checks)
+
+		users.findErr = nil
+
+		publish(users.checkErr)
+		assert.Equal(t, 1, users.checks, "Grafana may have counted it as a failed login")
+		assert.Zero(t, users.sets, "the password may be correct")
+
+		time.Sleep(recheckError)
+
+		users.checkErr = nil
+
+		publish(users.setErr)
+		assert.Equal(t, 2, users.checks, "Grafana would block the user")
+
+		users.setErr = nil
 
 		changed, err := a.Publish(t.Context())
+		require.NoError(t, err)
+		assert.True(t, changed)
+		assert.Equal(t, "new", users.password)
+	})
+}
+
+// Grafana also rejects the correct password of a blocked user, and refuses to
+// set the same password again.
+func TestAdminPasswordOfBlockedUser(t *testing.T) {
+	t.Setenv(adminPasswordEnv, "right")
+
+	synctest.Test(t, func(t *testing.T) {
+		users := &fakeUsers{password: "blocked", setErr: errors.New("same password")}
+		a := newAdminPassword(users)
+
+		require.NoError(t, a.Stage(t.Context(), nil))
+
+		_, err := a.Publish(t.Context())
+		require.ErrorIs(t, err, users.setErr)
+
+		users.password = "right"
+
+		time.Sleep(recheckWrong)
+
+		changed, err := a.Publish(t.Context())
+		require.NoError(t, err)
 		assert.False(t, changed)
-		require.ErrorIs(t, err, want)
-	}
-
-	publish(users.findErr)
-	assert.Zero(t, users.checks)
-
-	users.findErr = nil
-
-	publish(users.checkErr)
-
-	users.checkErr = nil
-	users.checks = 0
-
-	for range 10 {
-		publish(users.setErr)
-	}
-
-	assert.Equal(t, 1, users.checks, "Grafana would lock the user")
-
-	users.setErr = nil
-
-	changed, err := a.Publish(t.Context())
-	require.NoError(t, err)
-	assert.True(t, changed)
-	assert.Equal(t, "new", users.password)
+		assert.Equal(t, 1, users.sets)
+	})
 }
 
 func TestAdminPasswordError(t *testing.T) {
@@ -145,6 +174,8 @@ func TestAdminCredentialsLikeGrafana(t *testing.T) {
 		"nothing":      {nil, "admin", "", adminPasswordEnv + " is empty or not set"},
 		"both":         {map[string]string{adminPasswordEnv: "x", adminPasswordEnv + "__FILE": file}, "", "", "both"},
 		"no file":      {map[string]string{adminPasswordEnv: "x", adminUserEnv + "__FILE": "/does/not/exist"}, "", "", "no such file"},
+		"variable":     {map[string]string{adminPasswordEnv: "a${" + adminUserEnv + "}b", adminUserEnv: "x"}, "x", "axb", ""},
+		"not UTF-8":    {map[string]string{adminPasswordEnv: "a\xffb"}, "", "", "not valid UTF-8"},
 		"unknown":      {map[string]string{adminPasswordEnv: "$__env{DOES_NOT_EXIST}"}, "", "", "is not set"},
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -30,16 +30,32 @@ func TestLookup(t *testing.T) {
 }
 
 func TestExpand(t *testing.T) {
-	t.Setenv("SECRETFILE_TEST", "$__env{HOME}")
-
 	path := filepath.Join(t.TempDir(), "secret")
 	require.NoError(t, os.WriteFile(path, []byte("s3cret\n"), 0o600))
 
-	got, err := Expand("a $__file{" + path + "} b $__env{SECRETFILE_TEST} $__other{x} $HOME")
-	require.NoError(t, err)
-	assert.Equal(t, "a s3cret b $__env{HOME} $__other{x} $HOME", got, "a value is not expanded again")
+	t.Setenv("SECRETFILE_TEST", "$__env{HOME}")
+	t.Setenv("SECRETFILE_REFERENCE", "$__file{"+path+"}")
+	t.Setenv("SECRETFILE_EMPTY", "")
+	t.Setenv("HOSTNAME", "")
 
-	_, err = Expand("$__env{SECRETFILE_MISSING} $__file{} $__file{/does/not/exist}")
+	hostname, err := os.Hostname()
+	require.NoError(t, err)
+
+	// The results are those of Grafana.
+	for in, want := range map[string]string{
+		"a $__file{" + path + "} b":    "a s3cret b",
+		"$__env{SECRETFILE_TEST}":      "$__env{HOME}",
+		"a${SECRETFILE_REFERENCE}b":    "as3cretb",
+		"a${SECRETFILE_EMPTY}b":        "ab",
+		"${HOSTNAME}":                  hostname,
+		"$__other{x} $HOME ${} {HOME}": "$__other{x} $HOME ${} {HOME}",
+	} {
+		got, err := Expand(in)
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	}
+
+	_, err = Expand("${SECRETFILE_MISSING} $__file{} $__file{/does/not/exist}")
 	require.ErrorContains(t, err, "SECRETFILE_MISSING is not set")
 	require.ErrorContains(t, err, "needs a path")
 	require.ErrorIs(t, err, os.ErrNotExist)

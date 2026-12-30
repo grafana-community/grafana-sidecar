@@ -288,6 +288,18 @@ func TestApplyKeepsUsedFolders(t *testing.T) {
 	assert.FileExists(t, other)
 }
 
+func TestApplyCreatesAdditionalFolders(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "other", "folder", "a.json")
+	target := newTarget(t, filepath.Join(dir, "first"), filepath.Join(dir, "other", "folder"))
+
+	assert.NoDirExists(t, filepath.Join(dir, "other"), "only if it is needed")
+	apply(t, target, map[string]string{path: "1"})
+	assert.FileExists(t, path)
+}
+
 func TestApplyOutside(t *testing.T) {
 	t.Parallel()
 

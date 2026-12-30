@@ -479,3 +479,95 @@ func TestManifestsTakeOver(t *testing.T) {
 	assert.Equal(t, map[string]any{"title": "x"}, get(t, client, "a").Object["spec"])
 	assert.Equal(t, "repositories", get(t, client, "a").GetLabels()[provisionerLabel])
 }
+
+func TestManifestsRemovedFields(t *testing.T) {
+	t.Parallel()
+
+	const (
+		object = "apiVersion: provisioning.grafana.app/v0alpha1\nkind: Repository\n"
+		plain  = object + "metadata: {name: a}\n"
+	)
+
+	m, client := newManifests(t)
+
+	_, err := syncManifests(t, m, object+"metadata: {name: a, annotations: {grafana.app/folder: x}}\n"+
+		"secure: {token: {create: x}, other: {create: x}}")
+	require.NoError(t, err)
+
+	// Grafana replaces the values and adds a secret of its own.
+	stored := get(t, client, "a")
+	stored.Object["secure"] = map[string]any{
+		"token": map[string]any{"name": "1"}, "other": map[string]any{"name": "2"}, "webhookSecret": map[string]any{"name": "3"},
+	}
+	_, err = client.Resource(repositories).Namespace("org-2").Update(t.Context(), stored, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	_, err = syncManifests(t, m, plain+"secure: {token: {create: x}}")
+	require.NoError(t, err)
+
+	update := lastUpdate(t, client)
+	assert.Equal(t, map[string]any{
+		"token": map[string]any{"create": "x"}, "other": map[string]any{"remove": true},
+	}, update.Object["secure"])
+	assert.NotContains(t, update.GetAnnotations(), folderAnnotation)
+
+	stored = get(t, client, "a")
+	stored.Object["secure"] = map[string]any{"token": map[string]any{"name": "1"}, "webhookSecret": map[string]any{"name": "3"}}
+	_, err = client.Resource(repositories).Namespace("org-2").Update(t.Context(), stored, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	_, err = syncManifests(t, m, plain)
+	require.NoError(t, err)
+
+	update = lastUpdate(t, client)
+	assert.Equal(t, map[string]any{"token": map[string]any{"remove": true}}, update.Object["secure"])
+	assert.NotContains(t, update.GetAnnotations(), secureFields)
+
+	changed, err := syncManifests(t, m, plain)
+	require.NoError(t, err)
+	assert.False(t, changed)
+}
+
+func TestManifestsExportedObject(t *testing.T) {
+	t.Parallel()
+
+	m, client := newManifests(t)
+
+	_, err := syncManifests(t, m, `apiVersion: provisioning.grafana.app/v0alpha1
+kind: Repository
+metadata: {name: a, uid: x, resourceVersion: "5", generation: 2, creationTimestamp: "2026-01-01T00:00:00Z", managedFields: [{manager: x}]}
+status: {x: y}
+`)
+	require.NoError(t, err)
+
+	created := get(t, client, "a")
+	assert.Empty(t, created.GetUID())
+	assert.Empty(t, created.GetManagedFields())
+	assert.Zero(t, created.GetGeneration())
+	assert.NotContains(t, created.Object, "status")
+}
+
+func TestPruneStopsWhenCredentialsAreRejected(t *testing.T) {
+	t.Parallel()
+
+	m, client := newManifests(t)
+	_, err := syncManifests(t, m, repository("a", "x", "x"), repository("b", "x", "x"))
+	require.NoError(t, err)
+	changes(client)
+	failOn(client, "delete", "repositories", grafana.ErrUnauthorized)
+
+	_, err = syncManifests(t, m)
+	require.ErrorIs(t, err, grafana.ErrUnauthorized)
+	assert.Equal(t, []string{"delete repositories"}, changes(client), "Grafana would lock the user")
+
+	client = newDashboardClient()
+	d := newDashboards(t, client, nil)
+	syncDashboards(t, d, object("a", map[string]string{"a.json": `{"title":"A"}`, "b.json": `{"title":"B"}`}))
+	changes(client)
+	failOn(client, "delete", "dashboards", grafana.ErrUnauthorized)
+
+	require.NoError(t, d.Stage(t.Context(), nil))
+	_, err = d.Publish(t.Context())
+	require.ErrorIs(t, err, grafana.ErrUnauthorized)
+	assert.Equal(t, []string{"delete dashboards"}, changes(client))
+}

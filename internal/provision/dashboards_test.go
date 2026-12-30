@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -195,6 +196,40 @@ func TestDashboardsFolders(t *testing.T) {
 
 	require.True(t, syncDashboards(t, d, a, b))
 	assert.Empty(t, listNames(t, client, dashboards)["a"].GetAnnotations()["grafana.app/folder"])
+}
+
+func TestDashboardsStayInTheOldestFolder(t *testing.T) {
+	t.Parallel()
+
+	folder := func(name string, created time.Time) *unstructured.Unstructured {
+		f := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"title": "Team"}}}
+		f.SetGroupVersionKind(folderKind)
+		f.SetNamespace("default")
+		f.SetName(name)
+		f.SetCreationTimestamp(metav1.NewTime(created))
+
+		return f
+	}
+
+	client := newDashboardClient(folder("b", time.Unix(1, 0)), folder("a", time.Unix(2, 0)), folder("c", time.Unix(1, 0)))
+	syncDashboards(t, newDashboards(t, client, nil), inFolder("x", "Team", map[string]string{"x.json": `{"uid":"x","title":"X"}`}))
+	assert.Equal(t, "b", listNames(t, client, dashboards)["x"].GetAnnotations()[folderAnnotation])
+}
+
+func TestDashboardsGeneralFolder(t *testing.T) {
+	t.Parallel()
+
+	client := newDashboardClient()
+	syncDashboards(t, newDashboards(t, client, nil),
+		inFolder("a", "General", map[string]string{"a.json": `{"uid":"a","title":"A"}`}),
+		inFolder("b", "general/Team", map[string]string{"b.json": `{"uid":"b","title":"B"}`}))
+
+	got := listNames(t, client, dashboards)
+	assert.Empty(t, got["a"].GetAnnotations()[folderAnnotation])
+
+	folder := listNames(t, client, folders)
+	require.Len(t, folder, 1)
+	assert.Empty(t, folder[got["b"].GetAnnotations()[folderAnnotation]].GetAnnotations()[folderAnnotation])
 }
 
 func TestDashboardsFolderSettings(t *testing.T) {

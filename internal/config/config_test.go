@@ -69,6 +69,12 @@ func TestParseErrors(t *testing.T) {
 		"ALL and others":     {`{provisioners: [{type: dashboards, namespaces: [ALL, a]}]}`, "must not combine"},
 		"empty namespace":    {`{provisioners: [{type: dashboards, namespaces: [""]}]}`, "empty name"},
 		"bad resource name":  {`{provisioners: [{type: dashboards, names: [pod/a]}]}`, "invalid resource name"},
+		"name of other kind": {`{provisioners: [{type: repositories, names: [configmap/a]}]}`, "excluded by resource secret"},
+		"name elsewhere":     {`{provisioners: [{type: dashboards, names: [b/secret/a]}]}`, "not in one of the namespaces [default]"},
+		"notification names": {
+			`{provisioners: [{type: alerting, name: a-b, target: api}, {type: alerting, name: a, target: api}]}`,
+			`name "a-b" must not start with "a-"`,
+		},
 		"manifest folder":    {`{provisioners: [{type: repositories, folder: /x}]}`, "folder settings are not supported"},
 		"files with prune":   {`{provisioners: [{type: dashboards, target: files, prune: true}]}`, "not supported for type dashboards"},
 		"manifest resources": {`{provisioners: [{type: manifests}]}`, "resources must list"},
@@ -124,7 +130,23 @@ func TestParseErrors(t *testing.T) {
 		`{path: a.json, grafanaCom: {id: 1, revision: 2}}]}]}`), "")
 	require.NoError(t, err)
 
-	cfg, err := Parse([]byte(`{provisioners: [{type: dashboards}]}`), "default")
+	for _, valid := range []string{
+		`{type: dashboards, namespaces: [ALL], names: [b/secret/a, a]}`,
+		`{type: dashboards, namespaces: [a, b], names: [b/configmap/a]}`,
+		// These don't share notification objects.
+		`{type: alerting, target: api}, {type: alerting, name: alerting-b, target: api, organization: {id: 2}}`,
+		`{type: alerting, target: api}, {type: alerting, name: alerting-b}, {type: dashboards, name: alerting-c}`,
+		`{type: alerting, name: a, target: api}, {type: alerting, name: ab, target: api}`,
+	} {
+		_, err := Parse([]byte(`{provisioners: [`+valid+`]}`), "default")
+		require.NoError(t, err, valid)
+	}
+
+	cfg, err := Parse([]byte(`{provisioners: [{type: dashboards}, {type: manifests, resources: [{group: a, kind: b}]}]}`), "default")
+	require.NoError(t, err)
+	assert.Equal(t, TypeManifests, cfg.Provisioners[0].Type, "they can contain the folders")
+
+	cfg, err = Parse([]byte(`{provisioners: [{type: dashboards}]}`), "default")
 	require.NoError(t, err)
 	assert.Equal(t, TargetAPI, cfg.Provisioners[0].Target)
 	assert.False(t, cfg.Provisioners[0].WritesFiles())

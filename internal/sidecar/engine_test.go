@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/grafana-community/grafana-sidecar/internal/files"
 	"github.com/grafana-community/grafana-sidecar/internal/grafana"
 	"github.com/grafana-community/grafana-sidecar/internal/kube"
 	"github.com/grafana-community/grafana-sidecar/internal/provision"
@@ -145,6 +146,50 @@ func TestBurstIsPublishedOnce(t *testing.T) {
 		}
 
 		assert.Equal(t, both, wait(time.Hour))
+	})
+}
+
+func TestChangesAreHandledInOrder(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture()
+		_, folders := f.add(t, "folders")
+		dashboards, d := f.add(t, "dashboards")
+		wait := f.run(t)
+		wait(time.Second)
+
+		both := []string{"stage folders", "stage dashboards", "publish folders", "publish dashboards"}
+
+		d.onChange()
+		time.Sleep(500 * time.Millisecond)
+		folders.onChange()
+		assert.Equal(t, both, wait(time.Minute), "the later change is the one the other depends on")
+
+		f.set(errors.New("rejected"), &dashboards.publishErr)
+		d.onChange()
+		assert.Equal(t, []string{"stage dashboards", "publish dashboards"}, wait(1500*time.Millisecond))
+		folders.onChange()
+		assert.Equal(t, []string{"stage folders", "publish folders", "publish dashboards"}, wait(1200*time.Millisecond),
+			"a retry doesn't overtake a change")
+	})
+}
+
+func TestOutageKeepsTheOrder(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture()
+		f.add(t, "folders")
+		dashboards, d := f.add(t, "dashboards")
+		wait := f.run(t)
+		wait(time.Second)
+
+		f.set(grafana.ErrUnavailable, &dashboards.publishErr)
+		d.onChange()
+		assert.Equal(t, []string{"stage dashboards", "publish dashboards"}, wait(1500*time.Millisecond))
+
+		f.set(nil, &dashboards.publishErr)
+		assert.Equal(t, []string{"publish folders", "publish dashboards"}, wait(time.Hour),
+			"Grafana can have lost the folders")
 	})
 }
 
@@ -284,6 +329,78 @@ func TestResync(t *testing.T) {
 		wait(time.Second)
 
 		assert.Equal(t, []string{"stage a", "publish a", "stage a", "publish a"}, wait(2*time.Minute))
+	})
+}
+
+func TestResyncIsNotPostponedByErrors(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture()
+		a, _ := f.add(t, "a")
+		a.resync = 5 * time.Minute
+		a.publishErr = errors.New("a dashboard is rejected")
+
+		stages := 0
+
+		for _, call := range f.run(t)(time.Hour + time.Minute) {
+			if call == "stage a" {
+				stages++
+			}
+		}
+
+		assert.Equal(t, 1+12, stages, "downloads are still refreshed")
+	})
+}
+
+func TestRunOnceErrors(t *testing.T) {
+	t.Parallel()
+
+	for name, tt := range map[string]struct {
+		err  error
+		want string
+	}{
+		"write": {
+			&provision.PartialError{Err: errors.Join(errors.New("x"), &files.PathError{Errs: []error{errors.New("read-only")}})},
+			"read-only",
+		},
+		"download": {&provision.PartialError{Err: errors.New("download failed")}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				f := newFixture()
+				a, _ := f.add(t, "a")
+				a.stageErr = tt.err
+
+				err := f.engine.RunOnce(t.Context())
+				if tt.want == "" {
+					require.NoError(t, err)
+					return
+				}
+
+				require.ErrorContains(t, err, tt.want)
+			})
+		})
+	}
+}
+
+func TestRunOnceWithoutPermission(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture()
+		_, slow := f.add(t, "slow")
+		slow.synced.Store(false)
+
+		_, ok := f.add(t, "ok")
+		ok.synced.Store(true)
+
+		start := time.Now()
+
+		time.AfterFunc(90*time.Second, func() { f.engine.units[0].readFailed.Store(true) })
+
+		require.ErrorContains(t, f.engine.RunOnce(t.Context()), "provisioner slow can't read from Kubernetes")
+		assert.Equal(t, 2*time.Minute, time.Since(start), "a slow answer is no error")
+		assert.Empty(t, f.calls)
 	})
 }
 

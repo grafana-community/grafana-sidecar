@@ -72,10 +72,11 @@ var alertingResources = []GroupKind{
 
 // typeOrder is the order in which provisioners are handled. It follows Grafana,
 // which provisions data sources first and dashboards last at startup. A new
-// password should not have to wait for any of them.
+// password should not have to wait for any of them. Manifests can contain the
+// folders of alert rules and dashboards.
 var typeOrder = []Type{
-	TypeAdminPassword, TypeDatasources, TypePlugins, TypeAccessControl, TypeAlerting, TypeDashboards,
-	TypeManifests, TypeRepositories,
+	TypeAdminPassword, TypeDatasources, TypePlugins, TypeAccessControl, TypeManifests, TypeAlerting,
+	TypeDashboards, TypeRepositories,
 }
 
 type fileDefaults struct {
@@ -498,9 +499,30 @@ func (c *Config) validate() error {
 		for _, err := range p.validate() {
 			errs = append(errs, fmt.Errorf("provisioners[%d] (%s): %w", i, p.Name, err))
 		}
+
+		for j := range c.Provisioners {
+			if p.ownsNamesOf(&c.Provisioners[j]) {
+				errs = append(errs, fmt.Errorf("provisioners[%d]: name %q must not start with %q, because provisioner %q "+
+					"would delete its notification objects", j, c.Provisioners[j].Name, p.NamePrefix(), p.Name))
+			}
+		}
 	}
 
 	return errors.Join(errs...)
+}
+
+// NamePrefix is how the names of notification objects start that belong to the
+// provisioner. Grafana doesn't store any other hint.
+func (p *Provisioner) NamePrefix() string { return p.Name + "-" }
+
+// ownsNamesOf reports whether objects of other look like those of p.
+func (p *Provisioner) ownsNamesOf(other *Provisioner) bool {
+	return p.hasNotifications() && other.hasNotifications() && p.Organization == other.Organization &&
+		strings.HasPrefix(other.Name, p.NamePrefix())
+}
+
+func (p *Provisioner) hasNotifications() bool {
+	return slices.ContainsFunc(p.Resources, func(r GroupKind) bool { return r.Group == AlertingNotificationsGroup })
 }
 
 func (p *Provisioner) validate() []error {
@@ -582,9 +604,17 @@ func (p *Provisioner) validateSelection() []error {
 		errs = append(errs, fmt.Errorf("namespaces must not combine %s with other namespaces", AllNamespaces))
 	}
 
-	for _, name := range p.Names {
-		if _, err := ParseName(name); err != nil {
+	for _, s := range p.Names {
+		name, err := ParseName(s)
+
+		switch {
+		case err != nil:
 			errs = append(errs, err)
+		case name.Kind != "" && !slices.Contains(p.Resource.Kinds(), name.Kind):
+			errs = append(errs, fmt.Errorf("names: %q is excluded by resource %s", s, p.Resource))
+		case name.Namespace != "" && !slices.Contains(p.Namespaces, name.Namespace) &&
+			!slices.Contains(p.Namespaces, AllNamespaces):
+			errs = append(errs, fmt.Errorf("names: %q is not in one of the namespaces %v", s, p.Namespaces))
 		}
 	}
 

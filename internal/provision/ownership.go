@@ -53,8 +53,6 @@ func ownershipOf(kind schema.GroupKind) ownership {
 
 func (m *Manifests) managerID() string { return managedByValue + "/" + m.cfg.Name }
 
-func (m *Manifests) namePrefix() string { return m.cfg.Name + "-" }
-
 // selector returns the labels of the objects that belong to the provisioner.
 func (m *Manifests) selector() labels.Selector {
 	return labels.SelectorFromSet(labels.Set{managedByLabel: managedByValue, provisionerLabel: m.cfg.Name})
@@ -68,7 +66,7 @@ func (m *Manifests) owns(kind schema.GroupKind, obj metav1.Object) bool {
 	case ownedByManager:
 		return annotations[managerKindAnnotation] == managerKind && annotations[managerIDAnnotation] == m.managerID()
 	case ownedByName:
-		return annotations[provenanceAnnotation] == provenanceAPI && strings.HasPrefix(obj.GetName(), m.namePrefix())
+		return annotations[provenanceAnnotation] == provenanceAPI && strings.HasPrefix(obj.GetName(), m.cfg.NamePrefix())
 	case ownedByLabel:
 	}
 
