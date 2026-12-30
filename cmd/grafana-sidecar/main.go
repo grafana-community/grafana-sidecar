@@ -48,6 +48,8 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("grafana-sidecar", flag.ContinueOnError)
 	configFile := flags.String("config.file", "/etc/grafana-sidecar/config.yaml", "Path to the configuration file.")
 	checkConfig := flags.Bool("config.check", false, "Validate the configuration file and exit.")
+	reloadInterval := flags.Duration("config.reload-interval", 10*time.Second,
+		"How often to look for changes of the configuration file. 0 disables it.")
 	once := flags.Bool("once", false, "Write all files once and exit, without contacting Grafana. For init containers.")
 	listen := flags.String("web.listen-address", ":8080", "Address of the health and metrics endpoints.")
 	logLevel := flags.String("log.level", "info", "Log level: debug, info, warn or error.")
@@ -74,7 +76,9 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 
 	klog.SetSlogLogger(logger.With("component", "client-go"))
 
-	cfg, err := config.Load(*configFile, kube.PodNamespace())
+	load := func() (*config.Config, error) { return config.Load(*configFile, kube.PodNamespace()) }
+
+	cfg, err := load()
 	if err != nil {
 		return err
 	}
@@ -95,20 +99,34 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	registry.MustRegister(
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 
-	engine, err := newEngine(ctx, cfg, *once, registry, logger)
-	if err != nil {
-		return err
-	}
-
 	if *once {
+		engine, err := newEngine(ctx, cfg, engineOptions{once: true}, registry, logger)
+		if err != nil {
+			return err
+		}
+
 		return engine.RunOnce(ctx)
 	}
 
-	return serve(ctx, engine, *listen, registry, logger)
+	s := newSupervisor(cfg, load, *reloadInterval, registry, logger)
+	if err := s.start(ctx, false); err != nil {
+		return err
+	}
+
+	return serve(ctx, s, *listen, logger)
+}
+
+type engineOptions struct {
+	// once is set for init containers.
+	once bool
+	// reloaded is set if the engine replaces another one.
+	reloaded bool
+	// removed has provisioners whose files are deleted.
+	removed []config.Provisioner
 }
 
 func newEngine(
-	ctx context.Context, cfg *config.Config, once bool, registry prometheus.Registerer, logger *slog.Logger,
+	ctx context.Context, cfg *config.Config, opts engineOptions, registry prometheus.Registerer, logger *slog.Logger,
 ) (*sidecar.Engine, error) {
 	var (
 		kubeClient *kube.Client
@@ -123,7 +141,7 @@ func newEngine(
 
 		// An init container ends before the events are sent. The normal one finds
 		// the same failures.
-		if cfg.Kubernetes.Events && !once {
+		if cfg.Kubernetes.Events && !opts.once {
 			events = kube.NewEvents(ctx, kubeClient)
 		}
 	}
@@ -136,14 +154,26 @@ func newEngine(
 	claims := &provision.Registry{}
 	engine := sidecar.NewEngine(cfg.Sync.Debounce.Duration, cfg.Sync.MaxDelay.Duration, registry, logger)
 
+	// They come first, because another provisioner may write the same files.
+	for i := range opts.removed {
+		if err := addRemoved(engine, &opts.removed[i], cfg.Downloads, grafanaClient, logger); err != nil {
+			return nil, err
+		}
+	}
+
 	for i := range cfg.Provisioners {
-		p := &cfg.Provisioners[i]
+		p := new(cfg.Provisioners[i])
+		if opts.reloaded {
+			// Grafana may be running already and not know a new folder.
+			p.Reload.Initial = new(true)
+		}
+
 		log := logger.With("provisioner", p.Name)
 
 		var provisioner sidecar.Provisioner
 
 		switch {
-		case !p.WritesFiles() && once:
+		case !p.WritesFiles() && opts.once:
 			log.Info("Skipping provisioner, because it needs a running Grafana")
 			continue
 		case p.Type == config.TypeAdminPassword:
@@ -154,7 +184,7 @@ func newEngine(
 			provisioner = provision.NewManifests(p, grafanaClient, claims, events, log)
 		default:
 			var reloader provision.Reloader
-			if !once {
+			if !opts.once {
 				reloader = grafanaClient
 			}
 
@@ -183,8 +213,25 @@ func newEngine(
 	return engine, nil
 }
 
+func addRemoved(
+	engine *sidecar.Engine, p *config.Provisioner, downloads config.Downloads, client *grafana.Client, logger *slog.Logger,
+) error {
+	// The name can be in use again, with another folder.
+	name := p.Name + " (removed)"
+	log := logger.With("provisioner", name)
+
+	provisioner, err := provision.NewRemovedFiles(p, downloads, client, log)
+	if err != nil {
+		return fmt.Errorf("provisioner %s: %w", name, err)
+	}
+
+	return engine.Add(name, provisioner, log, func(func(), func()) (sidecar.Sources, error) {
+		return provision.NoSources{}, nil
+	})
+}
+
 func serve(
-	ctx context.Context, engine *sidecar.Engine, listen string, gatherer prometheus.Gatherer, logger *slog.Logger,
+	ctx context.Context, s *supervisor, listen string, logger *slog.Logger,
 ) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -194,7 +241,7 @@ func serve(
 		return fmt.Errorf("start health endpoint: %w", err)
 	}
 
-	server := sidecar.NewServer(listen, engine.Ready, gatherer)
+	server := sidecar.NewServer(listen, s.Ready, s)
 
 	go func() {
 		if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
@@ -202,13 +249,18 @@ func serve(
 		}
 	}()
 
-	engine.Run(ctx)
+	runErr := s.Run(ctx)
+
 	logger.Info("Stopping")
 
 	shutdownCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer stop()
 
 	_ = server.Shutdown(shutdownCtx) //nolint:errcheck // The process ends anyway.
+
+	if runErr != nil {
+		return runErr
+	}
 
 	if err := context.Cause(ctx); !errors.Is(err, context.Canceled) {
 		return err

@@ -102,8 +102,39 @@ func NewTarget(name string, folders []string, mode os.FileMode, logger *slog.Log
 	return t, nil
 }
 
-func (t *Target) statePath() string {
-	return filepath.Join(t.folders[0], reservedPrefix+"-"+t.name)
+func (t *Target) statePath() string { return statePath(t.folders[0], t.name) }
+
+func statePath(folder, name string) string {
+	return filepath.Join(folder, reservedPrefix+"-"+name)
+}
+
+// HasState reports whether a Target with this name and first folder has ever
+// written something and was not forgotten.
+func HasState(folder, name string) bool {
+	_, err := os.Stat(statePath(folder, name))
+	return err == nil
+}
+
+// RenameState hands the files of a Target over to one with another name.
+func RenameState(folder, from, to string) error {
+	if err := os.Rename(statePath(folder, from), statePath(folder, to)); err != nil {
+		return fmt.Errorf("rename state: %w", err)
+	}
+
+	return nil
+}
+
+// Forget removes the state if there is nothing left to do.
+func (t *Target) Forget() error {
+	if len(t.state.Files) > 0 || t.state.ReloadPending {
+		return nil
+	}
+
+	if err := os.Remove(t.statePath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("remove state: %w", err)
+	}
+
+	return nil
 }
 
 // Fresh reports whether the folder had no state yet, i.e. Grafana has not been
