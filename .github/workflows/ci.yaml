@@ -50,19 +50,15 @@ jobs:
           persist-credentials: 'false'
           fetch-depth: 0
 
-      # semrel skips branches other than main, so a pull request is checked out
-      # as the default branch.
-      - name: Use the default branch as the branch name
-        run: git switch -C "$DEFAULT_BRANCH"
-        env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-
       # Shows the next version. It runs before setup-go, because it installs
       # its own version of Go.
       - name: semrel --dry-run
         uses: SemRels/semrel@b7b407d697afdfe21b323d445c61456d88d0dd88 # v0.32.1
         with:
           dry-run: 'true'
+        env:
+          # semrel skips pull requests, unless this variable names the branch.
+          CI_COMMIT_BRANCH: ${{ github.event.repository.default_branch }}
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with: # zizmor: ignore[cache-poisoning] No release artifacts.
