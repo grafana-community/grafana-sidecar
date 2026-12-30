@@ -11,6 +11,10 @@ on:
 
 permissions: {}
 
+env:
+  # renovate: go=github.com/SemRels/semrel
+  SEMREL_VERSION: v0.32.1
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -64,6 +68,11 @@ jobs:
           # renovate: github=goreleaser/goreleaser
           version: v2.20.6
           install-only: true
+
+      # Shows the next version. semrel skips branches other than main, so it
+      # gets main as the branch of a pull request.
+      - name: semrel --dry-run
+        run: GITHUB_HEAD_REF=main go run "github.com/SemRels/semrel/cmd/semrel@$SEMREL_VERSION" release --dry-run
 
       # Builds everything that a release has, then tests the image.
       - name: make e2e
@@ -192,8 +201,6 @@ jobs:
         id: semrel
         run: go run "github.com/SemRels/semrel/cmd/semrel@$SEMREL_VERSION" release --github-output
         env:
-          # renovate: go=github.com/SemRels/semrel
-          SEMREL_VERSION: v0.32.1
           GIT_COMMITTER_NAME: github-actions[bot]
           GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
 
