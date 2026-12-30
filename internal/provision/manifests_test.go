@@ -91,13 +91,14 @@ func (f *fakeAPI) ResourceName(_ context.Context, _, _, kind string) (string, er
 
 	return map[string]string{
 		"Repository": "repositories", "Connection": "connections", "Dashboard": "dashboards", "Folder": "folders",
+		"Receiver": "receivers", "AlertRule": "alertrules",
 	}[kind], nil
 }
 
 func newManifests(t *testing.T, existing ...runtime.Object) (*Manifests, *fake.FakeDynamicClient) {
 	t.Helper()
 
-	cfg, err := config.Parse([]byte("provisioners: [{type: repositories}]"), "default")
+	cfg, err := config.Parse([]byte("provisioners: [{type: repositories, organization: {id: 2}}]"), "default")
 	require.NoError(t, err)
 
 	client := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
@@ -136,7 +137,7 @@ func syncManifests(t *testing.T, m *Manifests, content ...string) (bool, error) 
 func get(t *testing.T, client dynamic.Interface, name string) *unstructured.Unstructured {
 	t.Helper()
 
-	obj, err := client.Resource(repositories).Namespace("default").Get(t.Context(), name, metav1.GetOptions{})
+	obj, err := client.Resource(repositories).Namespace("org-2").Get(t.Context(), name, metav1.GetOptions{})
 	require.NoError(t, err)
 
 	return obj
@@ -180,7 +181,7 @@ func TestManifestsLifecycle(t *testing.T) {
 		specChecksum: created.GetAnnotations()[specChecksum], "old": "x",
 	})
 
-	_, err = client.Resource(repositories).Namespace("default").Update(t.Context(), created, metav1.UpdateOptions{})
+	_, err = client.Resource(repositories).Namespace("org-2").Update(t.Context(), created, metav1.UpdateOptions{})
 	require.NoError(t, err)
 
 	changed, err = syncManifests(t, m, repository("a", "one", "x"), repository("b", "one", "x"))
@@ -197,7 +198,7 @@ func TestManifestsLifecycle(t *testing.T) {
 	assert.Equal(t, "me", update.GetAnnotations()["grafana.app/createdBy"])
 	assert.NotContains(t, update.GetAnnotations(), "old")
 
-	_, err = client.Resource(repositories).Namespace("default").Get(t.Context(), "b", metav1.GetOptions{})
+	_, err = client.Resource(repositories).Namespace("org-2").Get(t.Context(), "b", metav1.GetOptions{})
 	assert.True(t, apierrors.IsNotFound(err), "b has no manifest any more")
 
 	_, err = syncManifests(t, m, repository("a", "two", "y"))
@@ -211,7 +212,7 @@ func TestManifestsDoNotDeleteWhatTheyDoNotOwn(t *testing.T) {
 	foreign := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "provisioning.grafana.app/v0alpha1", "kind": "Repository",
 		"metadata": map[string]any{
-			"name": "ui", "namespace": "default",
+			"name": "ui", "namespace": "org-2",
 			"labels": map[string]any{managedByLabel: managedByValue, provisionerLabel: "other"},
 		},
 	}}
@@ -397,7 +398,7 @@ func TestManifestsGrafanaErrors(t *testing.T) {
 			_, err = m.Publish(t.Context())
 			require.NoError(t, err)
 
-			list, err := client.Resource(repositories).Namespace("default").List(t.Context(), metav1.ListOptions{})
+			list, err := client.Resource(repositories).Namespace("org-2").List(t.Context(), metav1.ListOptions{})
 			require.NoError(t, err)
 			require.Len(t, list.Items, 1)
 			assert.Equal(t, map[string]any{"title": "two"}, list.Items[0].Object["spec"])
@@ -459,7 +460,7 @@ func TestManifestsGzip(t *testing.T) {
 	get(t, client, "a")
 	stage(gzipped(t, "# empty"))
 
-	_, err := client.Resource(repositories).Namespace("default").Get(t.Context(), "a", metav1.GetOptions{})
+	_, err := client.Resource(repositories).Namespace("org-2").Get(t.Context(), "a", metav1.GetOptions{})
 	assert.True(t, apierrors.IsNotFound(err))
 }
 
@@ -468,7 +469,7 @@ func TestManifestsTakeOver(t *testing.T) {
 
 	foreign := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "provisioning.grafana.app/v0alpha1", "kind": "Repository",
-		"metadata": map[string]any{"name": "a", "namespace": "default"},
+		"metadata": map[string]any{"name": "a", "namespace": "org-2"},
 		"spec":     map[string]any{"title": "by hand"},
 	}}
 	m, client := newManifests(t, foreign)

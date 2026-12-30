@@ -351,7 +351,7 @@ func (d *Dashboards) Publish(ctx context.Context) (bool, error) {
 	existing := make(map[string]*metav1.PartialObjectMetadata, len(items))
 	for i := range items {
 		// Don't rely on the server for the decision to delete something.
-		if d.manifests.owns(&items[i]) {
+		if d.manifests.owns(dashboardKind.GroupKind(), &items[i]) {
 			existing[items[i].GetName()] = &items[i]
 		}
 	}

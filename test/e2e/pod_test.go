@@ -255,10 +255,13 @@ func startPod(t *testing.T) *pod {
 			"GF_AUTH_JWT_ROLE_ATTRIBUTE_PATH":        "sub == 'system:serviceaccount:default:grafana' && 'GrafanaAdmin'",
 			"GF_AUTH_JWT_ROLE_ATTRIBUTE_STRICT":      "true",
 			"GF_AUTH_JWT_ALLOW_ASSIGN_GRAFANA_ADMIN": "true",
-			"GF_ANALYTICS_REPORTING_ENABLED":         "false",
-			"GF_ANALYTICS_CHECK_FOR_UPDATES":         "false",
-			"GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES":  "false",
-			"GF_PLUGINS_PREINSTALL_DISABLED":         "true",
+			// Gives the sidecar access to all organizations.
+			"GF_AUTH_JWT_ORG_ATTRIBUTE_PATH":        "aud",
+			"GF_AUTH_JWT_ORG_MAPPING":               "grafana:*:Admin",
+			"GF_ANALYTICS_REPORTING_ENABLED":        "false",
+			"GF_ANALYTICS_CHECK_FOR_UPDATES":        "false",
+			"GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES": "false",
+			"GF_PLUGINS_PREINSTALL_DISABLED":        "true",
 		}),
 	)
 	logOnFailure(t, "grafana", grafana)
