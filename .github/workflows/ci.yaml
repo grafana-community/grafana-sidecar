@@ -51,9 +51,11 @@ jobs:
           fetch-depth: 0
 
       # semrel skips branches other than main, so a pull request is checked out
-      # as main.
-      - name: Use main as the branch name
-        run: git switch -C main
+      # as the default branch.
+      - name: Use the default branch as the branch name
+        run: git switch -C "$DEFAULT_BRANCH"
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
 
       # Shows the next version. It runs before setup-go, because it installs
       # its own version of Go.
