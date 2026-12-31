@@ -158,7 +158,7 @@ jobs:
   # passed, unless one of the others fails or is cancelled.
   fail:
     name: fail
-    if: ${{ cancelled() || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'failure') }}
+    if: ${{ cancelled() || !success() }}
     needs:
       - build
       - goreleaser
